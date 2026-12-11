@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Usage: video-start <name>
+# Starts capturing the display to video/<name>.mp4 in the out directory and returns once
+# capture has begun. The out directory is /sandbox/out unless DESKTOP_OUT_DIR names another.
+#
+# A test that crashes can't leave a video running for the next one: a video that is still
+# running is stopped and finished first, every video stops by itself after VIDEO_MAX_SECONDS,
+# and the file plays even if ffmpeg is killed.
+#
+# The file has VIDEO_FPS frames a second, 1 to 60.
+set -euo pipefail
+
+source /usr/local/lib/desktop/common.sh
+
+help_if_asked "$@"
+
+(($# == 1)) || fail "usage: video-start <name>"
+
+name="$1"
+file="$out_dir/video/$name.mp4"
+
+require_name "$name"
+require_setting VIDEO_FPS
+require_setting VIDEO_MAX_SECONDS
+
+read -r width height _ < <(display_geometry) || fail "the display $DISPLAY does not answer"
+
+# x264 takes even dimensions only. A display with an odd one loses its last row or column.
+video_width=$((width / 2 * 2))
+video_height=$((height / 2 * 2))
+
+require_writable "$out_dir/video"
+
+mkdir -p "$video_state"
+
+# One video-start or video-stop at a time.
+exec {lock}> "$video_state/lock"
+flock "$lock"
+
+finish_video 30 || true
+
+starting="$video_state/starting"
+
+rm -rf "$starting"
+mkdir -p "$starting"
+
+# - Its own session and no stream of ours, so the video outlives this command and the
+#   `docker exec` that ran it. video-run stays as ffmpeg's parent.
+# - A key frame every two seconds, and a fragment at each, written to the file at once: a
+#   killed ffmpeg loses at most the last two seconds, and no index is left to write at the
+#   end. Two settings make that true. Without zerolatency the encoder holds back a frame for
+#   each of its threads, which is seconds of video. Without flush_packets a finished fragment
+#   waits in a buffer that a quiet display takes minutes to fill.
+# - The log level carries the moment capture began; the tag on each line lets the warnings be
+#   picked out later.
+# - The frame rate is given twice: to the capture, and to the file. Given to the capture
+#   alone, ffmpeg works the file's rate out from the first frames' times and gets a number
+#   close to it, not it.
+setsid /usr/local/lib/desktop/video-run "$starting" "$file" \
+  -nostdin -hide_banner -nostats -loglevel level+info -y \
+  -f x11grab -draw_mouse 1 -framerate "$VIDEO_FPS" -video_size "${video_width}x${video_height}" -i "$DISPLAY" \
+  -t "$VIDEO_MAX_SECONDS" -r "$VIDEO_FPS" \
+  -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -g "$((VIDEO_FPS * 2))" \
+  -movflags +frag_keyframe+empty_moov+default_base_moof -flush_packets 1 \
+  "$file" < /dev/null > /dev/null 2>&1 {lock}>&- &
+
+# Until ffmpeg has opened both the display and the file it may still give up. video-run
+# writes down who it is a moment after it starts.
+for _ in {1..300}; do
+  ! video_began "$starting" || break
+
+  if [[ -e $starting/runner ]] && ! video_running "$starting"; then
+    break
+  fi
+
+  sleep 0.1
+done
+
+if ! video_began "$starting" || ! video_running "$starting" || ! started="$(video_started_millis "$starting")"; then
+  kill_video "$starting"
+
+  cat "$starting/log" >&2 2> /dev/null || true
+
+  # What was started is gone, and the video that video-stop names is the one it was.
+  rm -rf "$starting"
+
+  fail "ffmpeg did not begin capturing $DISPLAY to $file"
+fi
+
+rm -rf "$video_state/current"
+mv "$starting" "$video_state/current"
+
+echo "started: $file (${video_width}x${video_height}, $VIDEO_FPS fps, at most $VIDEO_MAX_SECONDS s)" \
+  | to_container_output video
+
+print_json \
+  --arg file "$file" \
+  --argjson started "$started" \
+  --argjson width "$video_width" \
+  --argjson height "$video_height" \
+  --argjson fps "$VIDEO_FPS" \
+  '{$file, startedAtMillis: $started, $width, $height, $fps}'

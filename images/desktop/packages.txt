@@ -1,0 +1,64 @@
+# The packages of the desktop base image, one or more to a line. The Dockerfile installs
+# exactly these, without recommended packages, from the archive snapshot it names.
+#
+# Changing this file rebuilds the package layer, which is the slow one.
+
+# The session: an init, a display, a window manager and a session bus.
+tini
+xvfb
+openbox
+dbus-x11
+
+# Watching the desktop: VNC, and websockify to reach it from a browser. noVNC, the page it
+# serves, is not from the archive, whose release is from 2021: the Dockerfile installs one of
+# its own.
+x11vnc
+websockify
+
+# Video of the display.
+ffmpeg
+
+# For the image's commands, and for a caller with `docker exec`: JSON, process tools, HTTP,
+# and tools that look at and act on the display. openssl is named, although ca-certificates
+# brings it, because the session makes the VNC password file with it.
+ca-certificates
+curl
+jq
+openssl
+procps
+wmctrl
+xdotool
+x11-utils
+x11-xserver-utils
+xauth
+
+# Python, with imaging and arrays, for programs that run in the session and work on
+# pictures of the display. Named here although other packages happen to bring them.
+python3
+python3-pil
+python3-numpy
+
+# Fonts: without any, a GUI toolkit draws boxes or nothing.
+fonts-dejavu-core
+fonts-liberation2
+fonts-noto-core
+# Chinese, Japanese and Korean, which Noto's core fonts do not cover: a name such as 南野工場
+# shows as boxes without them (the second fleet trial, 2026-12-01).
+fonts-noto-cjk
+
+# Runtime libraries for GUI applications. They are here, and not in a layer on top, so that a
+# layer on top never needs a slow package layer of its own.
+
+# What a Java desktop toolkit loads: Swing and AWT, JavaFX, javax.sound and javax.print.
+# libasound2t64 and libcups2t64 are named explicitly, as Python is above, so they stay even if
+# another package drops them.
+libgtk-3-0t64
+libgl1
+libxtst6
+libxi6
+libxrender1
+libxext6
+libfreetype6
+libfontconfig1
+libasound2t64
+libcups2t64

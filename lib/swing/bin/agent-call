@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# Usage: agent-call [<which agent>] [--png <file>] <tool> [<arguments, as JSON>] [<field>...]
+#        agent-call [<which agent>] [--png <file>] --stdin <tool>
+#        agent-call [<which agent>] --tools
+#
+#   <which agent>   --main <name> | --pid <process id> | --window <window id> | --port <port>
+#   <field>         <name>=<text> | <name>:=<JSON>
+#
+# Calls a tool of the Swing agent in an application in this container, and prints what the
+# tool returned: the JSON text of its result. It exits non-zero, with the reason on stderr,
+# when the agent refuses the request or the tool fails.
+#
+# The arguments are a JSON object, fields set one by one, or both: a field is set after the
+# object is read. `name=value` sets a text and `name:=value` sets JSON, a number or a list
+# for one, and a dot in a name goes into an object:
+#
+#   agent-call observe
+#   agent-call observe max_nodes:=100
+#   agent-call perform action=click query.text=Save
+#   agent-call perform '{"action": "type", "query": {"name": "host"}, "text": "localhost"}'
+#   agent-call locate query.role=button until=present timeout_ms:=30000
+#   agent-call --png /tmp/frame.png screenshot query.role=frame
+#
+#   --png     where to put the picture a tool returns, as `screenshot` does. Without it the
+#             picture is dropped, and only the tool's text is printed.
+#   --stdin   reads the arguments, a JSON object, from standard input. They are then in no
+#             command line, where any process in the container can read them, and may be
+#             longer than one: Linux takes at most 128 KiB in a word of one.
+#   --tools   lists the agent's tools, each with its description and the schema of its
+#             arguments, and calls none.
+#
+# Which agent. An application started with the agent serves on the first free port of the
+# agent's range once it shows a window. Where one agent answers, it is the one that is
+# called. Where several do, say which: by the main class or jar of its JVM, its process, a
+# window of its application, or its port. `agent-find` lists them.
+#
+# How long a call may take is the tool's own to say: `timeout_ms` in the arguments, or the
+# tool's default without it. This waits that long and a little more.
+#
+# SWING_AGENT_TOKEN   the token every agent in the container was given. Required.
+# SWING_AGENT_PORT    the port, or the range of ports, the agents were given. Left out, it
+#                     is the agent's own: 7800 to 7815.
+set -euo pipefail
+
+source /usr/local/lib/desktop/common.sh
+source /opt/ui-sandbox/swing/lib/agents.sh
+
+help_if_asked "$@"
+
+usage="usage: agent-call [--main <name> | --pid <process id> | --window <window id> | --port <port>] [--png <file>] [--stdin] <tool> [<arguments, as JSON>] [<name>=<text> | <name>:=<JSON>]... (see --help)"
+
+# How much longer than the tool's own time a call is waited for, in seconds: the time the
+# request and the answer take on the way.
+margin=5
+
+which=()
+port=""
+png=""
+list=false
+stdin=false
+tool=""
+arguments='{}'
+fields=()
+
+while (($# > 0)); do
+  case "$1" in
+    --main | --pid | --window)
+      which=("$1" "${2:?$usage}")
+      shift 2
+      ;;
+    --port)
+      port="${2:?$usage}"
+      shift 2
+      ;;
+    --png)
+      png="${2:?$usage}"
+      shift 2
+      ;;
+    --tools)
+      list=true
+      shift
+      ;;
+    --stdin)
+      stdin=true
+      shift
+      ;;
+    *)
+      if [[ -z $tool && $list == false ]]; then
+        tool="$1"
+      elif [[ $1 == \{* && ${#fields[@]} -eq 0 ]]; then
+        arguments="$1"
+      else
+        fields+=("$1")
+      fi
+
+      shift
+      ;;
+  esac
+done
+
+[[ $list == true || -n $tool ]] || fail "$usage"
+
+if [[ $stdin == true ]]; then
+  [[ $list == false && $arguments == '{}' && ${#fields[@]} -eq 0 ]] \
+    || fail "--stdin stands in for a tool's arguments, which come on standard input and nowhere else"
+
+  arguments="$(cat)"
+fi
+
+# A tool's name goes into a header of the request, which ends at the end of a line.
+[[ $list == true || $tool =~ ^[!-~]+$ ]] || fail "'$tool' is not a tool's name"
+
+[[ -n ${SWING_AGENT_TOKEN:-} ]] \
+  || fail "SWING_AGENT_TOKEN is not set: an agent serves nothing without a token, so there is none to call"
+
+# The arguments: the object, and then each field set in it. The object reaches jq on its
+# standard input, and never as an argument.
+jq --exit-status 'type == "object"' <<< "$arguments" > /dev/null 2>&1 \
+  || fail "the arguments are not a JSON object"
+
+for field in "${fields[@]}"; do
+  name="${field%%=*}"
+  value="${field#*=}"
+
+  [[ $field == *=* && $name =~ ^[A-Za-z_][A-Za-z0-9_.]*:?$ ]] \
+    || fail "'$field' is not a field: <name>=<text> or <name>:=<JSON>"
+
+  # A name that ends with a colon was written `name:=value`, and its value is JSON.
+  kind=--arg
+
+  if [[ $name == *: ]]; then
+    kind=--argjson
+    name="${name%:}"
+  fi
+
+  # The variables in the filter are jq's own.
+  # shellcheck disable=SC2016
+  arguments="$(
+    jq --compact-output --arg name "$name" "$kind" value "$value" \
+      'setpath($name | split("."); $value)' <<< "$arguments" 2> /dev/null
+  )" || fail "the value of '$name' is not JSON; write $name=<text> for a text"
+done
+
+# Which agent: its port. Asked for by its port, it is taken at its word.
+if [[ -z $port ]]; then
+  found="$(/opt/ui-sandbox/swing/bin/agent-find "${which[@]}" 2>&1)" || fail "${found#agent-find: }"
+
+  if ((${#which[@]} == 0)); then
+    there="$(jq --raw-output 'map("\(.main // "a JVM that does not say") in process \(.pid) on \(.port)") | join("; ")' <<< "$found")"
+
+    case "$(jq 'length' <<< "$found")" in
+      0) fail "no agent answers on a port of $agent_ports: is an application running that was started with the agent, and is its window up?" ;;
+      1) found="$(jq --compact-output '.[0]' <<< "$found")" ;;
+      *) fail "more than one agent answers, so say which with --main, --pid, --window or --port; there: $there" ;;
+    esac
+  fi
+
+  port="$(jq '.port' <<< "$found")"
+fi
+
+[[ $port =~ ^[1-9][0-9]*$ ]] || fail "a port is a number, not '$port'"
+
+answer="$(mktemp)"
+trap 'rm -f "$answer"' EXIT
+
+# Sends one request and leaves the answer in a file: a picture makes an answer of megabytes.
+# Ends the command when the agent does not answer, or refuses the request.
+ask() {
+  local seconds="$1" status=0
+
+  agent_post "$port" "$@" > "$answer" || status=$?
+
+  case "$status" in
+    0) ;;
+    28) fail "the agent on port $port did not answer within $seconds s" ;;
+    *) fail "the agent on port $port could not be asked (curl exited with $status)" ;;
+  esac
+
+  jq --exit-status 'type == "object"' "$answer" > /dev/null 2>&1 \
+    || fail "what answers on port $port is not an agent: $(head --bytes=200 "$answer")"
+
+  if jq --exit-status 'has("error")' "$answer" > /dev/null; then
+    fail "the agent refused the request: $(jq --raw-output '"\(.error.message) (\(.error.code))"' "$answer")"
+  fi
+}
+
+if [[ $list == true ]]; then
+  ask "$agent_discover_seconds" tools/list
+
+  jq --compact-output --monochrome-output '.result.tools[] | {name, description, inputSchema}' "$answer"
+  exit 0
+fi
+
+# How long the tool may take, in milliseconds: what the arguments say, or the tool's own
+# default, and for a tool that is not the agent's own, the longest the agent gives any.
+case "$tool" in
+  perform | settle) default=5000 ;;
+  observe | locate | describe | read | screenshot) default=15000 ;;
+  *) default=120000 ;;
+esac
+
+# The variable in the filter is jq's own.
+# shellcheck disable=SC2016
+millis="$(jq --argjson default "$default" 'if (.timeout_ms | type) == "number" then .timeout_ms else $default end | ceil' <<< "$arguments")"
+
+ask "$((millis / 1000 + 1 + margin))" tools/call "$tool" <<< "$arguments"
+
+text='.result.content[] | select(.type == "text") | .text'
+
+if jq --exit-status '.result.isError == true' "$answer" > /dev/null; then
+  fail "$tool failed: $(jq --raw-output "$text" "$answer")"
+fi
+
+if [[ -n $png ]]; then
+  jq --exit-status '.result.content | any(.type == "image")' "$answer" > /dev/null \
+    || fail "$tool returned no picture to put in $png"
+
+  jq --raw-output 'first(.result.content[] | select(.type == "image")) | .data' "$answer" \
+    | base64 --decode > "$png" \
+    || fail "can't write the picture to $png"
+fi
+
+jq --raw-output "$text" "$answer"

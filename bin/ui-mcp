@@ -1,0 +1,3016 @@
+#!/usr/bin/env python3
+"""Usage: tools/ui-mcp [--worktree <path>] [--call-seconds <seconds>] [--trace <file>]
+       tools/ui-mcp pictures [<worktree>]
+
+The MCP server `ui`: the UI sandbox of tools/ui as tool calls, for a coding agent's client:
+Claude Code, Codex or Antigravity. It serves MCP on standard input and output, and needs
+Docker, Git and Python 3.9 or later with its standard library. See docs/mcp.md.
+
+One server serves every worktree of this repository: those git lists for it. Each call
+names its worktree by the absolute path of the worktree's root, and runs that worktree's own
+tools/ui, so the command line stays the one implementation of the sandbox. The server
+remembers nothing between two calls. It asks tools/ui for the state of each worktree's
+sandbox.
+
+  --worktree       the worktree a call is for when it names none. Without it, every call
+                   names one. A path inside a worktree means that worktree, which must be one
+                   of this repository's, or the server does not start.
+  --call-seconds   the longest a call takes, 50 s unless it says. Keep it under the client's
+                   own bound: a wait that would take longer answers within it, and says how
+                   to go on.
+  --trace          a file to which every message in and out is added, a line of JSON each,
+                   with the data of a picture left out.
+
+`pictures` prints the pictures a worktree keeps as evidence, those taken with a name and a
+caption, as a JSON list, oldest first: the worktree named, or the one around the current
+directory. See docs/mcp.md for the evidence format.
+"""
+
+import base64
+import contextlib
+import copy
+import datetime
+import errno
+import fcntl
+import importlib.util
+import json
+import os
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import stat
+import threading
+import time
+
+NAME = "ui"
+
+# The revision of MCP without a handshake, in which every request says its revision in its
+# _meta, and the revisions with one, newest first. Claude Code asks server/discover first, in
+# the former, and Codex sends initialize, in one of the latter.
+STATELESS = "2026-07-28"
+HANDSHAKE_REVISIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+
+PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion"
+SERVER_INFO = "io.modelcontextprotocol/serverInfo"
+
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
+METHOD_NOT_FOUND = -32601
+INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
+
+# The tool's own files: a release unpacked by mise, or a checkout of ui-sandbox.
+HOME = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+RELEASE = os.path.isfile(os.path.join(HOME, "lib", "ui-sandbox", "VERSION"))
+
+
+def _load_module(name):
+    path = os.path.join(HOME, "lib", "ui-sandbox", name + ".py")
+    spec = importlib.util.spec_from_file_location("ui_sandbox_" + name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+CONFIG = _load_module("config")
+CAPTURE = _load_module("capture")
+VERSION = CONFIG.tool_version()
+
+# The Swing agent's tools, and the files that hold their schemas and descriptions as the
+# agent reports them: lib/swing-agent/ in a release, swing-agent/docs/ in a checkout.
+AGENT_TOOLS = ("observe", "locate", "describe", "read", "perform", "settle", "screenshot")
+SCHEMA_DIR = (
+    os.path.join(HOME, "lib", "swing-agent")
+    if RELEASE
+    else os.path.join(HOME, "swing-agent", "docs")
+)
+AGENT_SCHEMAS = os.path.join(SCHEMA_DIR, "tool-schemas.json")
+AGENT_DESCRIPTIONS = os.path.join(SCHEMA_DIR, "tool-descriptions.json")
+
+# A picture without a name is kept under the time it was taken. One with a name is evidence,
+# kept under that name, and its caption is beside it.
+PICTURE_NAME = r"^[a-z0-9]+(-[a-z0-9]+)*$"
+CAPTION_CHARACTERS = 1000
+
+# Shared name patterns and reserved sandbox environment variables live in lib/ui-sandbox/config.py.
+APP_NAME = CONFIG.APP_NAME
+SERVICE_NAME = CONFIG.DNS_NAME
+IMAGE_NAME = CONFIG.DNS_NAME
+TOOL_NAME = CONFIG.TOOL_NAME
+VARIABLE_NAME = CONFIG.VARIABLE_NAME
+SANDBOX_VARIABLES = CONFIG.SANDBOX_VARIABLES
+SANDBOX_PREFIXES = CONFIG.SANDBOX_PREFIXES
+APP_ENV_PREFIX = "UI_SANDBOX_APP_ENV_"
+
+# The longest arguments of the agent's tools that go on a command line, in bytes. Longer ones go
+# on standard input: Linux takes at most 128 KiB in one word of a command line.
+COMMAND_LINE_ARGUMENTS = 32 * 1024
+
+# What app_logs returns at most, from the end of the log.
+LOG_CHARACTERS = 64 * 1024
+
+DEFAULT_SIZE = "1280x800"
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+class Failure(Exception):
+    """A call that fails, answered with a result that says why, for the model to read."""
+
+
+class Cancelled(Exception):
+    """A request the client cancelled, which is not answered."""
+
+
+class RpcError(Exception):
+    """A request that is answered with a JSON-RPC error."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def compact(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def text_result(value, is_error=False):
+    text = value if isinstance(value, str) else compact(value)
+
+    return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def png_size(data):
+    """A PNG's width and height, which its first chunk, IHDR, holds at bytes 16 to 24. None
+    for what is no PNG."""
+    if len(data) < 24 or not data.startswith(PNG_SIGNATURE) or data[12:16] != b"IHDR":
+        return None
+
+    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+
+
+def no_constant(name):
+    raise ValueError(f"{name} is no JSON value")
+
+
+def loads(text):
+    """JSON as JSON has it: Python's own reader also takes NaN and Infinity, which pass any
+    minimum and maximum."""
+    return json.loads(text, parse_constant=no_constant)
+
+
+def parse_json(text):
+    try:
+        return loads(text)
+    except ValueError:
+        return text
+
+
+@contextlib.contextmanager
+def held(path, call, what):
+    """Holds a lock file for as long as a block runs, and waits for it no longer than a call
+    may: a call that can't have it within its time fails, and says what holds it."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+
+    try:
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if call.cancelled:
+                    raise Cancelled() from None
+
+                if call.left() <= 3:
+                    raise Failure(f"{what} kept this call waiting for the whole of its time: call again.") from None
+
+                time.sleep(0.1)
+
+        yield
+    finally:
+        # Closing it lets the lock go.
+        os.close(descriptor)
+
+
+# ---- the worktrees
+
+
+def git(directory, *arguments):
+    """What git prints for a directory, or None where git fails there. Git is given none of
+    the GIT_ variables of this server's environment: GIT_DIR, for one, makes any directory a
+    worktree of the repository it names."""
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+    try:
+        ran = subprocess.run(
+            ["git", "-C", directory, *arguments],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=environment,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    return ran.stdout.strip() if ran.returncode == 0 else None
+
+
+def repository_of(directory):
+    """The root of the worktree a directory is in, and the git directory every worktree of its
+    repository shares. None for a directory in no worktree."""
+    found = git(directory, "rev-parse", "--show-toplevel", "--git-common-dir")
+
+    if found is None or len(found.splitlines()) != 2:
+        return None
+
+    root, common = found.splitlines()
+
+    return os.path.realpath(root), os.path.realpath(os.path.join(directory, common))
+
+
+def worktrees_of(directory):
+    """The roots of every worktree git lists for the repository a directory is in, or None
+    where git can't list them."""
+    listed = git(directory, "worktree", "list", "--porcelain")
+
+    if listed is None:
+        return None
+
+    return {os.path.realpath(line[len("worktree ") :]) for line in listed.splitlines() if line.startswith("worktree ")}
+
+
+def inside(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def in_sandbox_output(path, worktree_root):
+    """True when path is build/ui or lies beneath any build/ui directory inside worktree_root.
+    Containers write under build/ui/, so project discovery never enters it."""
+    if not inside(path, worktree_root):
+        return False
+    rel = os.path.relpath(path, worktree_root)
+    if rel == ".":
+        return False
+    parts = rel.split(os.sep)
+    for idx in range(len(parts) - 1):
+        if parts[idx] == "build" and parts[idx + 1] == "ui":
+            return True
+    return False
+
+
+def find_project_in_worktree(start, worktree_root):
+    """Walks up from start to worktree_root, returning the nearest directory outside build/ui/
+    holding ui-sandbox.json."""
+    cur = start
+    while True:
+        if not in_sandbox_output(cur, worktree_root) and os.path.isfile(os.path.join(cur, "ui-sandbox.json")):
+            return cur
+        if cur == worktree_root or cur == os.path.dirname(cur):
+            return None
+        cur = os.path.dirname(cur)
+
+
+class Repository:
+    """The repository this server serves: the one around --worktree or the startup directory.
+    A call may name a worktree root of it, or a nested project directory inside a listed
+    worktree (outside build/ui/) that directly holds ui-sandbox.json."""
+
+    def __init__(self, directory):
+        found = repository_of(directory)
+
+        if found is None:
+            raise Failure(f"git can't say which repository {directory} is in, so which worktrees are its is not known")
+
+        self.home, self.common = found
+
+    def resolve_worktree(self, given):
+        """Validates that given is an existing directory inside a worktree that git lists for
+        this repository and not inside build/ui/. Returns (real_path, worktree_root)."""
+        if not isinstance(given, str) or not os.path.isabs(given):
+            raise Failure(f"worktree is the absolute path of a worktree's or project's root, not {compact(given)}")
+
+        path = os.path.realpath(given)
+
+        if not os.path.isdir(path):
+            raise Failure(f"{given} is not a directory")
+
+        found = repository_of(path)
+
+        if found is None:
+            raise Failure(f"{given} is not in a git worktree")
+
+        wt_root, common = found
+
+        if common != self.common:
+            raise Failure(f"{given} is a worktree of another repository, not of the one {self.home} is in")
+
+        # A directory can say it is a worktree of this repository, with a .git file of its own
+        # making, and git lists only those that git worktree add made.
+        listed = worktrees_of(self.home)
+
+        if listed is None:
+            raise Failure(f"git can't list the worktrees of {self.home}, so whether {given} is one is not known")
+
+        if wt_root not in listed:
+            raise Failure(f"{given} is not one of the worktrees that git lists for the repository {self.home} is in: git worktree list names them")
+
+        if in_sandbox_output(path, wt_root):
+            raise Failure(f"{given} is inside build/ui/, which is sandbox output and not a project root")
+
+        return path, wt_root
+
+    def resolve(self, given):
+        """Returns (project_root, ui_path) for the worktree or nested project a call names.
+
+        The directory must be inside a worktree that git lists for this repository (outside
+        build/ui/) and directly hold ui-sandbox.json resolving inside the selected project.
+        The broker never executes a wrapper found in a nested project: it always runs the
+        enclosing worktree's tools/ui, or this server's own bin/ui when the worktree has none.
+        """
+        path, wt_root = self.resolve_worktree(given)
+
+        config = os.path.join(path, "ui-sandbox.json")
+
+        if os.path.lexists(config):
+            config_status, _ = CONFIG.resolve_trusted_path(path, CONFIG.CONFIG_FILE)
+            if config_status == "build_ui":
+                raise Failure(f"{given}'s ui-sandbox.json resolves through build/ui/, which is never read on the host")
+            if config_status == "outside":
+                raise Failure(f"{given}'s ui-sandbox.json resolves outside the project {path}")
+            if config_status == "loop":
+                raise Failure(f"{given}'s ui-sandbox.json has too many symbolic links")
+
+        if not os.path.isfile(config):
+            if path != wt_root:
+                suggested = find_project_in_worktree(path, wt_root) or wt_root
+                raise Failure(
+                    f"{given} is inside the worktree {wt_root}, and is not a project root (no ui-sandbox.json): "
+                    f"name {suggested}"
+                )
+            raise Failure(f"{given} has no ui-sandbox.json, so it has no sandbox")
+
+        root_ui = os.path.join(wt_root, "tools", "ui")
+        if os.path.exists(root_ui) or os.path.islink(root_ui):
+            ui_status, ui_real = CONFIG.resolve_trusted_path(wt_root, "tools/ui")
+            if ui_status == "build_ui":
+                raise Failure(f"{wt_root}'s tools/ui resolves through build/ui/, which is never run on the host")
+            if ui_status == "outside":
+                raise Failure(f"{wt_root}'s tools/ui is {ui_real}, which is not in the worktree")
+            if ui_status == "loop":
+                raise Failure(f"{wt_root}'s tools/ui has too many symbolic links")
+            if not os.access(ui_real, os.X_OK):
+                raise Failure(f"{wt_root}'s tools/ui is not executable")
+            ui = root_ui
+        else:
+            home_ui = os.path.join(HOME, "bin", "ui")
+            if not os.access(home_ui, os.X_OK):
+                raise Failure(f"{given} has no tools/ui in {wt_root}, and {home_ui} is not executable")
+            ui = home_ui
+
+        return path, ui
+
+
+# ---- the arguments
+
+
+def check(arguments, schema, path=""):
+    """Says what is wrong with arguments that a schema of this server's describes, or None.
+    It knows the parts of JSON Schema that the schemas here use."""
+    kind = schema.get("type")
+    where = path or "the arguments"
+
+    expected = {
+        "object": dict,
+        "array": list,
+        "string": str,
+        "boolean": bool,
+        "integer": int,
+        "number": (int, float),
+    }
+
+    if kind is not None:
+        is_bool = isinstance(arguments, bool)
+
+        if not isinstance(arguments, expected[kind]) or (is_bool and kind in ("integer", "number")):
+            return f"{where} must be {'an' if kind[0] in 'aeiou' else 'a'} {kind}"
+
+    if "enum" in schema and arguments not in schema["enum"]:
+        return f"{where} is one of {', '.join(map(str, schema['enum']))}, not {compact(arguments)}"
+
+    if isinstance(arguments, (int, float)) and not isinstance(arguments, bool):
+        if "minimum" in schema and arguments < schema["minimum"]:
+            return f"{where} is at least {schema['minimum']}"
+
+        if "maximum" in schema and arguments > schema["maximum"]:
+            return f"{where} is at most {schema['maximum']}"
+
+    if isinstance(arguments, str):
+        if len(arguments) < schema.get("minLength", 0):
+            return f"{where} must not be empty" if schema["minLength"] == 1 else f"{where} is too short"
+
+        if "maxLength" in schema and len(arguments) > schema["maxLength"]:
+            return f"{where} holds at most {schema['maxLength']} characters"
+
+        # Every pattern here is anchored at both ends, and holds the whole text. In Python, and
+        # not in JSON Schema, $ also matches before a line end that ends the text.
+        if "pattern" in schema and not re.fullmatch(schema["pattern"], arguments):
+            return f"{where} does not match {schema['pattern']}: {compact(arguments)}"
+
+    if isinstance(arguments, list):
+        if len(arguments) < schema.get("minItems", 0):
+            return f"{where} holds at least {schema['minItems']} items"
+
+        if "maxItems" in schema and len(arguments) > schema["maxItems"]:
+            return f"{where} holds at most {schema['maxItems']} items"
+
+        for index, item in enumerate(arguments):
+            problem = check(item, schema.get("items", {}), f"{path or 'the list'}[{index}]")
+
+            if problem:
+                return problem
+
+    if isinstance(arguments, dict):
+        properties = schema.get("properties", {})
+
+        for name in schema.get("required", ()):
+            if name not in arguments:
+                return f"{name} is required"
+
+        for name, value in arguments.items():
+            inner = f"{path}.{name}" if path else name
+
+            if "propertyNames" in schema:
+                problem = check(name, schema["propertyNames"], f"a name in {where}")
+
+                if problem:
+                    return problem
+
+            if name in properties:
+                problem = check(value, properties[name], inner)
+            elif schema.get("additionalProperties") is False:
+                taken = ", ".join(properties) or "nothing"
+                return f"{path or 'this tool'} takes {taken}, and not {name}"
+            elif isinstance(schema.get("additionalProperties"), dict):
+                problem = check(value, schema["additionalProperties"], inner)
+            else:
+                problem = None
+
+            if problem:
+                return problem
+
+    return None
+
+
+# ---- tools/ui
+
+
+class Ran:
+    """What a run of tools/ui did."""
+
+    def __init__(self, command, code, out, err):
+        self.command = command
+        self.code = code
+        self.out = out
+        self.err = err
+
+    @property
+    def ok(self):
+        return self.code == 0
+
+    def json(self):
+        try:
+            return loads(self.out)
+        except ValueError as e:
+            raise Failure(f"{self.described()} printed what is not JSON: {self.out[:300]!r}") from e
+
+    def json_lines(self):
+        return [parse_json(line) for line in self.out.splitlines() if line.strip()]
+
+    def notes(self):
+        """What tools/ui said on the side, on standard error, a line each."""
+        return [line for line in self.err.splitlines() if line.strip()]
+
+    def described(self):
+        shown = " ".join(self.command)
+
+        return "tools/ui " + (shown if len(shown) <= 200 else shown[:200] + "...")
+
+
+def parse_status(text):
+    """What `tools/ui status` prints, as an object: each line is <key>: <value>, and a value
+    that is JSON is read as JSON. A key may repeat, as `app` does: its values make a list."""
+    status = {}
+
+    for line in text.splitlines():
+        key, colon, value = line.partition(":")
+
+        if not colon or not key.strip() or " " in key.strip():
+            continue
+
+        key, value = key.strip(), parse_json(value.strip())
+
+        # The host prints the sandbox identity first, before any command in the guest.
+        if key == "sandbox":
+            status.setdefault(key, value)
+        elif key == "app":
+            status.setdefault("apps", []).append(value)
+        elif key == "service":
+            status.setdefault("services", []).append(value)
+        else:
+            status[key] = value
+
+    if status.get("state") == "up":
+        status.setdefault("apps", [])
+        status.setdefault("services", [])
+
+    return status
+
+
+def child_environment(extra=None):
+    """The environment for a worktree's tools/ui: this server's own without __MISE_* or
+    UI_SANDBOX_CALLER_DIR variables. A mise shim sets __MISE_SHIM=1, which stops a nested
+    `mise exec` from auto-installing a worktree's pinned version of ui-sandbox."""
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("__MISE_") and key != "UI_SANDBOX_CALLER_DIR"
+    }
+
+    if extra:
+        environment.update(extra)
+
+    return environment
+
+
+class Call:
+    """One tool call: the worktree it is for, the time it has, and what it starts. It is made
+    as its request comes in, so that its time runs from then, and so that a cancellation that
+    comes straight after it finds it."""
+
+    def __init__(self, server, progress_token):
+        self.server = server
+        self.arguments = {}
+        self.progress_token = progress_token
+        self.deadline = time.monotonic() + server.call_seconds
+        self.root = None
+        self.ui_path = None
+
+        # What cancel() changes, and what ui() reads as it starts a process.
+        self.lock = threading.Lock()
+        self.cancelled = False
+        self.processes = []
+
+    def left(self):
+        return self.deadline - time.monotonic()
+
+    # ---- the worktree
+
+    def worktree(self):
+        given = self.arguments.get("worktree", self.server.default_worktree)
+
+        if given is None:
+            raise Failure(
+                "Name the worktree: worktree is the absolute path of the worktree's or nested project's root. "
+                "This server was started with no default worktree."
+            )
+
+        self.root, self.ui_path = self.server.repository.resolve(given)
+
+        return self.root
+
+    # ---- running tools/ui
+
+    def ui(self, *arguments, stdin=None, env=None, seconds=None, if_stopped=""):
+        """Runs the worktree's tools/ui, in the project's root, and returns what it did. It is
+        stopped, with all it started, when the call's time runs out or the call is cancelled;
+        if_stopped says what that leaves."""
+        bound = self.left() if seconds is None else min(seconds, self.left())
+
+        if bound <= 0.5:
+            raise Failure(f"The call ran out of its {self.server.call_seconds} s before tools/ui {arguments[0]} could run.")
+
+        ui = self.ui_path or os.path.join(self.root, "tools", "ui")
+        command = [ui, *arguments]
+        child_env = child_environment(env)
+
+        # Started under the lock that cancel() takes: a process starts before a cancellation,
+        # which then stops it, or not at all.
+        with self.lock:
+            if self.cancelled:
+                raise Cancelled()
+
+            try:
+                process = subprocess.Popen(
+                    command,
+                    cwd=self.root,
+                    stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=child_env,
+                    start_new_session=True,
+                )
+            except OSError as e:
+                raise Failure(unstarted(arguments, e)) from e
+
+            self.processes.append(process)
+
+        try:
+            out, err = self.finish(process, stdin, bound)
+        except subprocess.TimeoutExpired:
+            if self.cancelled:
+                raise Cancelled() from None
+
+            raise Failure(
+                f"tools/ui {' '.join(arguments[:2])} did not finish within {bound:.0f} s, and was stopped.{if_stopped}"
+            ) from None
+        finally:
+            with self.lock:
+                self.processes.remove(process)
+
+        if self.cancelled:
+            raise Cancelled()
+
+        return Ran(list(arguments), process.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"))
+
+    def finish(self, process, stdin, bound):
+        """What a process prints by the time it ends. When the call's time runs out or the
+        call is cancelled first, the process is stopped, with its group, and this raises
+        TimeoutExpired, within a few seconds more whatever the process does."""
+        data = stdin.encode("utf-8") if stdin is not None else None
+        deadline = time.monotonic() + bound
+
+        while True:
+            try:
+                return process.communicate(data, timeout=min(0.25, max(0.01, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                # communicate() has the data now, and goes on sending it when asked again.
+                data = None
+
+                if not self.cancelled and time.monotonic() < deadline:
+                    continue
+
+            stop_group(process)
+
+            try:
+                process.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                # Something that left the group still holds the pipes: they are let go.
+                for pipe in (process.stdin, process.stdout, process.stderr):
+                    if pipe is not None:
+                        pipe.close()
+
+            raise subprocess.TimeoutExpired(process.args, bound)
+
+    def cancel(self):
+        """Says that the call is cancelled, and sends SIGTERM to what it runs. The call's own
+        thread then stops each one for good. Returns them."""
+        with self.lock:
+            self.cancelled = True
+            processes = list(self.processes)
+
+        for process in processes:
+            signal_group(process, signal.SIGTERM)
+
+        return processes
+
+    def must(self, *arguments, **options):
+        """Runs tools/ui, and fails with what it said when it fails. A failure because the
+        sandbox is down says so, and which tool to call."""
+        ran = self.ui(*arguments, **options)
+
+        if not ran.ok:
+            self.fail_with(ran)
+
+        return ran
+
+    def fail_with(self, ran):
+        asked = self.ui("status")
+        status = parse_status(asked.out)
+
+        if "sandbox" in status:
+            state = self.state_of(status)
+
+            if state == "starting":
+                raise Failure(f"The sandbox of {self.root} is still starting: call sandbox_open to wait for it.")
+
+            if state == "down" and asked.code != 0:
+                raise Failure(f"The sandbox of {self.root} is down: call sandbox_open first.")
+
+        message = ran.err.strip() or ran.out.strip() or f"it exited with {ran.code}, and said nothing"
+
+        raise Failure(message)
+
+    def status(self, *options):
+        """The sandbox's status as tools/ui says it, up or down."""
+        ran = self.ui("status", *options)
+        status = parse_status(ran.out)
+
+        if "sandbox" not in status:
+            self.fail_with(ran)
+
+        return status
+
+    def state_of(self, status):
+        """The sandbox's state as a call answers it: starting while an open runs and the
+        desktop is not ready yet, whatever tools/ui says of its container, which runs before
+        the desktop in it is ready."""
+        desktop = status.get("desktop")
+        ready = status.get("state") == "up" and isinstance(desktop, dict) and desktop.get("ready") is True
+
+        if not ready and Opening(self, status["sandbox"]).running():
+            return "starting"
+
+        return status.get("state")
+
+    def progress(self, done, message):
+        if self.progress_token is not None:
+            self.server.output.notify(
+                "notifications/progress",
+                {"progressToken": self.progress_token, "progress": done, "message": message},
+            )
+
+    # ---- the Swing agent
+
+    def agent_port(self, app):
+        """The port of the Swing agent a call goes to: the one there is, or the one in the
+        application named."""
+        agents = self.must("agents").json()
+
+        if app is None:
+            if len(agents) == 1:
+                return agents[0]["port"]
+
+            if not agents:
+                raise Failure(
+                    f"No application with the Swing agent answers in the sandbox of {self.root}: "
+                    "start one with app_start. An agent answers once its application shows a window."
+                )
+
+            apps = [app for app, _ in self.apps_of(agents)]
+            named = sorted({app for app in apps if app is not None})
+            unnamed = apps.count(None)
+
+            # An agent in a JVM that app_start did not start, by tools/ui exec for one, has no
+            # name that app can give.
+            they = ", ".join(named) if named else "none that app_start named"
+
+            if named and unnamed:
+                they += f", and {unnamed} that app_start did not start, which app can't name"
+
+            raise Failure(
+                f"{len(agents)} applications with the Swing agent run in the sandbox: say which "
+                f"with app. They are: {they}."
+            )
+
+        state = self.must("app", "status", app).json()
+
+        if state.get("pid") is None:
+            raise Failure(f"No application named {app} was started in the sandbox of {self.root}: app_start starts one.")
+
+        if not state.get("running"):
+            raise Failure(
+                f"{app} has ended, with exit code {state.get('exitCode')}: app_logs says why, "
+                "and app_restart starts it again."
+            )
+
+        mine = [agent for name, agent in self.apps_of(agents, [state]) if name == app]
+
+        if not mine:
+            raise Failure(
+                f"{app} runs, and no Swing agent answers in it: it was started with no_agent, "
+                "or it shows no window yet."
+            )
+
+        if len(mine) > 1:
+            raise Failure(f"More than one Swing agent answers in {app}, which this server can't tell apart.")
+
+        return mine[0]["port"]
+
+    def apps_of(self, agents, apps=None):
+        """Pairs each agent with the application it is in: the one whose process group holds
+        its JVM. An agent in no application that app_start began is paired with None."""
+        if apps is None:
+            apps = self.must("app", "status").json_lines()
+
+        leaders = {app["pid"]: app["name"] for app in apps if isinstance(app, dict) and app.get("running")}
+        groups = {agent["pid"]: agent["pid"] for agent in agents}
+
+        if any(pid not in leaders for pid in groups):
+            listed = ",".join(str(pid) for pid in groups)
+            ran = self.ui("exec", "ps", "-o", "pid=,pgid=", "-p", listed)
+
+            for line in ran.out.splitlines():
+                fields = line.split()
+
+                if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit():
+                    groups[int(fields[0])] = int(fields[1])
+
+        return [(leaders.get(groups[agent["pid"]]), agent) for agent in agents]
+
+    def agent(self, port, tool, arguments, png=None):
+        """Calls a tool of the agent on a port, and returns what tools/ui printed. Arguments
+        too long for a word of a command line go on standard input, with call --stdin. A
+        tools/ui or a sandbox image older than that option refuses it, and such a call fails
+        there as it always did; every other call goes as it always went."""
+        command = ["call", "--port", str(port)] + (["--png", png] if png else [])
+        given = compact(arguments)
+
+        if len(given.encode("utf-8")) > COMMAND_LINE_ARGUMENTS:
+            return self.must(*command, "--stdin", tool, stdin=given)
+
+        return self.must(*command, tool, given)
+
+
+def unstarted(arguments, e):
+    """Why tools/ui could not be run, for the model to read."""
+    if e.errno == errno.E2BIG:
+        longest = max(len(word.encode("utf-8")) for word in arguments)
+
+        return (
+            f"tools/ui {arguments[0]}: its arguments are too long for a command line, with {longest} "
+            f"bytes in the longest word. A command line here holds at most {os.sysconf('SC_ARG_MAX')} "
+            "bytes, and on Linux a word at most 131072. Give it less."
+        )
+
+    return f"tools/ui {arguments[0]} could not be run: {e}"
+
+
+def signal_group(process, sent):
+    """Sends a signal to the group of a process that tools/ui started, while it has not been
+    waited for: after that, its number may be another's."""
+    if process.returncode is None:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, sent)
+
+
+def stop_group(process, patience=3):
+    """Stops a process that tools/ui started, and everything in its group: SIGTERM, then
+    SIGKILL to whatever is still there, the leader or what it left, after a few seconds."""
+    signal_group(process, signal.SIGTERM)
+
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=patience)
+
+    # The leader has been waited for, and the group may outlive it: it has the leader's number,
+    # which no other process is given while the group is there.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
+
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=1)
+
+
+# ---- opening a sandbox, which can take minutes
+
+
+def output_directory(root, sandbox):
+    """Where a sandbox leaves its logs, videos and pictures: build/ui/<sandbox>/, which the
+    container has at the same path, and which an application in the sandbox can write."""
+    return os.path.join(root, "build", "ui", sandbox)
+
+
+def host_directory(root, sandbox):
+    """Where the server keeps what only it may write of a sandbox: build/ui/.broker/<sandbox>/,
+    which the container has only in its mount of the repository, and that is read-only."""
+    return os.path.join(root, "build", "ui", ".broker", sandbox)
+
+
+def process_of(pid):
+    """What tells a process from any later one that is given its number: when it began, and
+    its command line, as ps prints them. None where there is no such process."""
+    if type(pid) is not int or pid <= 0:
+        return None
+
+    try:
+        ran = subprocess.run(
+            ["ps", "-o", "lstart=", "-o", "command=", "-p", str(pid)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    said = ran.stdout.strip()
+
+    return said if ran.returncode == 0 and said else None
+
+
+class Opening:
+    """A `tools/ui up` that runs by itself, apart from any call, so that a call can end and
+    the sandbox still comes up. A later call finds it, and waits for it instead of starting
+    another. Its files are in the sandbox's host directory, which an application in the
+    sandbox can read and can't change:
+
+      sandbox-open.json        the last start: its id, its process, and its arguments
+      sandbox-open-<id>.log    what a start printed
+      sandbox-open-<id>.exit   its exit code, once it has ended
+      sandbox-open.lock        held while a call starts an open or joins one, and while a
+                               close ends one and takes the sandbox down: the two never cross
+
+    A start's files are its own, so that a call that waits for one finds how it ended after
+    another has begun. A start removes those of every start but itself and the one before.
+
+    The start's process is known by its number, by when it began, and by its command line,
+    which holds the start's id: a later process given its number is not taken for it."""
+
+    def __init__(self, call, sandbox):
+        self.call = call
+        self.directory = host_directory(call.root, sandbox)
+        self.record = os.path.join(self.directory, "sandbox-open.json")
+        self.lock = os.path.join(self.directory, "sandbox-open.lock")
+
+    def read(self):
+        try:
+            with open(self.record) as file:
+                record = json.load(file)
+        except (OSError, ValueError):
+            return None
+
+        if not isinstance(record, dict) or not re.fullmatch(r"[0-9a-f]{16}", str(record.get("id"))):
+            return None
+
+        return record
+
+    def log(self, record):
+        return os.path.join(self.directory, f"sandbox-open-{record['id']}.log")
+
+    def exit(self, record):
+        return os.path.join(self.directory, f"sandbox-open-{record['id']}.exit")
+
+    def exit_code(self, record):
+        """The exit code of a start, once it has written one."""
+        try:
+            with open(self.exit(record)) as file:
+                return int(file.read().strip())
+        except (OSError, ValueError):
+            return None
+
+    def running(self, record=None):
+        """Whether a start still runs, the last one unless another is given: its process is
+        the one that began it, and it has not written its exit code."""
+        record = self.read() if record is None else record
+
+        if record is None or self.exit_code(record) is not None:
+            return False
+
+        return record.get("process") is not None and process_of(record.get("pid")) == record["process"]
+
+    def locked(self):
+        return held(self.lock, self.call, f"Another sandbox_open or sandbox_close of {self.call.root}")
+
+    def begin(self, arguments):
+        """The start a call waits for: the one that runs, or a new one."""
+        with self.locked():
+            record = self.read()
+
+            if record is not None and self.running(record):
+                return record
+
+            return self.start(arguments, record)
+
+    def start(self, arguments, previous):
+        """Starts `tools/ui up` in a session of its own, which outlives this call and this
+        server. Under the lock."""
+        os.makedirs(self.directory, mode=0o700, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(self.directory, 0o700)
+
+        record = {"id": secrets.token_hex(8)}
+        kept = {self.log(record), self.exit(record)}
+
+        if previous is not None:
+            kept |= {self.log(previous), self.exit(previous)}
+
+        for name in os.listdir(self.directory):
+            path = os.path.join(self.directory, name)
+
+            if re.fullmatch(r"sandbox-open-[0-9a-f]{16}\.(log|exit)", name) and path not in kept:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(path)
+
+        # Reserve the host-only record before launching anything detached.
+        temporary = self.record + "." + record["id"]
+        with open(temporary, "x", encoding="utf-8") as file:
+            try:
+                return self.launch(arguments, record, file)
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(temporary)
+
+    def launch(self, arguments, record, file):
+        ui = self.call.ui_path or os.path.join(self.call.root, "tools", "ui")
+        # The id is right after --open-runner so `ps` always identifies this start cleanly.
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                os.path.realpath(__file__),
+                "--open-runner",
+                record["id"],
+                ui,
+                self.log(record),
+                self.exit(record),
+                *arguments,
+            ],
+            cwd=self.call.root,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=child_environment(),
+            start_new_session=True,
+            umask=0o077,
+        )
+
+        try:
+            # Waited for, so that it leaves no zombie while this server runs.
+            threading.Thread(target=process.wait, daemon=True).start()
+
+            record.update(
+                {
+                    "pid": process.pid,
+                    "process": process_of(process.pid),
+                    "startedAt": now_iso(),
+                    "started": time.time(),
+                    "arguments": arguments,
+                }
+            )
+
+            if record["process"] is None and process.poll() is None:
+                # Nothing could tell later whether it runs, and a second start would cross it.
+                raise Failure("ps can't say which process the start of tools/ui up is, so it was stopped.")
+
+            json.dump(record, file)
+            file.close()
+            os.replace(file.name, self.record)
+        except BaseException:
+            # A later open or close cannot find an unrecorded process.
+            stop_group(process)
+            raise
+
+        return record
+
+    def stop(self):
+        """Ends the start that runs, if one does, with all it started, and forgets the last
+        one. Under the lock."""
+        record = self.read()
+
+        if record is not None and self.running(record):
+            pid = record["pid"]
+
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pid, signal.SIGTERM)
+
+            for _ in range(50):
+                if process_of(pid) != record["process"]:
+                    break
+
+                time.sleep(0.1)
+
+            # What it started is in its group, which may outlive it.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pid, signal.SIGKILL)
+
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(self.record)
+
+    def wait(self, record):
+        """Waits for a start to end, for as long as the call has, and returns its exit code:
+        None if it still runs when the call's time is nearly out. Fails at once when it has
+        ended without writing one."""
+        while True:
+            code = self.exit_code(record)
+
+            if code is not None:
+                return code
+
+            if not self.running(record):
+                # It may have written its code as it ended.
+                code = self.exit_code(record)
+
+                if code is not None:
+                    return code
+
+                current = self.read()
+
+                if current is None:
+                    raise Failure(f"The sandbox_open this call waited for was ended by a sandbox_close of {self.call.root}.")
+
+                if current["id"] != record["id"]:
+                    raise Failure("The sandbox_open this call waited for has ended, and another has begun since: call sandbox_open to wait for that one.")
+
+                said = "\n".join(self.last_lines(record, 30)).strip() or "(nothing)"
+
+                raise Failure(
+                    "tools/ui up has ended without writing its exit code, so it was killed: call sandbox_open "
+                    f"to start it again. It said, at its end:\n{said}"
+                )
+
+            if self.call.left() <= 3:
+                return None
+
+            elapsed = time.time() - record["started"]
+            self.call.progress(round(elapsed), (self.last_lines(record, 1) or ["starting"])[0][:200])
+
+            for _ in range(4):
+                if self.call.cancelled:
+                    raise Cancelled()
+
+                if self.call.left() <= 3 or self.exit_code(record) is not None:
+                    break
+
+                time.sleep(0.25)
+
+    def last_lines(self, record, count):
+        try:
+            with open(self.log(record), encoding="utf-8", errors="replace") as file:
+                return [line.rstrip("\n") for line in file.readlines()[-count:]]
+        except OSError:
+            return []
+
+    def notes(self, record):
+        try:
+            with open(self.log(record), encoding="utf-8", errors="replace") as file:
+                return [line.rstrip("\n") for line in file if line.startswith("ui: ") and not line.startswith("ui: building")]
+        except OSError:
+            return []
+
+
+# ---- the tools
+
+WORKTREE_DESCRIPTION = (
+    "The worktree (or nested project directory holding ui-sandbox.json) the call is for: "
+    "the absolute path of its root."
+)
+
+EVIDENCE_RULE = (
+    "A picture taken with name and caption is kept as evidence, with the commit it shows. "
+    "Take one of each thing your change adds that shows, and name its file when you report."
+)
+
+SHORT_LIST_LIMIT = 8
+
+
+def _format_app_line(name, app):
+    parts = []
+    if app.get("description"):
+        parts.append(CONFIG.sentence(app["description"]))
+    if app.get("build"):
+        parts.append(f"Build it with: {app['build']}.")
+
+    java_phrase = CONFIG.describe_java(app)
+    if java_phrase:
+        parts.append(f"{java_phrase}.")
+
+    if app.get("image"):
+        parts.append(f"Needs image {app['image']}.")
+    if app.get("idleTool"):
+        parts.append(f"Idle tool: {app['idleTool']}.")
+    if app.get("mcp") is not None:
+        parts.append("Supports mcp: true.")
+
+    if parts:
+        return f"- {name}: {' '.join(parts)}"
+    return f"- {name}."
+
+
+def _format_services_summary(services):
+    if not services:
+        return ""
+    names = list(services.keys())
+    if len(names) > SHORT_LIST_LIMIT:
+        return f"{', '.join(names)} (run 'tools/ui help' for details)"
+    parts = []
+    for svc_name, svc in services.items():
+        if svc.get("kind") == "group":
+            members = ", ".join(svc.get("services") or ())
+            parts.append(f"{svc_name} (group: {members})")
+        elif svc.get("address"):
+            parts.append(f"{svc_name} ({svc['address']})")
+        else:
+            parts.append(svc_name)
+    return ", ".join(parts)
+
+
+def _format_images_summary(cfg):
+    default_img = cfg["image"]
+    base_list = list(CONFIG.base_images())
+    project_images = list(cfg["images"].keys())
+
+    def mark_default(name):
+        return f"{name} (the default)" if name == default_img else name
+
+    base_text = ", ".join(mark_default(name) for name in base_list)
+    if not project_images:
+        return f"image: {base_text}"
+
+    if len(project_images) > SHORT_LIST_LIMIT:
+        proj_text = f"{', '.join(project_images)} (default: {default_img}; run 'tools/ui help' for details)"
+        return f"image: {proj_text}, or a base image: {', '.join(base_list)}"
+
+    proj_text = ", ".join(mark_default(name) for name in project_images)
+    return f"image: {proj_text}, or a base image: {base_text}"
+
+APP_PROPERTY = {
+    "type": "string",
+    "description": (
+        "The application to ask, by the name app_start gave it. Needed only where more than one "
+        "application in the sandbox has the Swing agent."
+    ),
+    "pattern": APP_NAME,
+}
+
+NAMED_APP = {"type": "string", "description": "The application, by the name app_start gave it.", "pattern": APP_NAME}
+
+PICTURE_PROPERTIES = {
+    "name": {
+        "type": "string",
+        "description": (
+            "Lowercase letters, digits and hyphens, such as about-dialog. Keeps the picture as "
+            "evidence, under this name, with caption beside it; a picture of that name is replaced. "
+            "Give caption with it."
+        ),
+        "pattern": PICTURE_NAME,
+        "maxLength": 64,
+    },
+    "caption": {
+        "type": "string",
+        "description": (
+            "With name: what the picture shows, in a sentence, for whoever reads it beside the "
+            "picture, as a pull request does."
+        ),
+        "minLength": 1,
+        "maxLength": CAPTION_CHARACTERS,
+    },
+}
+
+PICTURE_NOTE = (
+    " The picture is also saved as a PNG in the sandbox's output directory, and the answer "
+    "names the file. With name and caption it is kept as evidence; without, it is kept under "
+    "the time it was taken."
+)
+
+AGENT_PREFIX = "The Swing agent's own {name}, in the application on the sandbox's display. "
+
+READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
+ACTS = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
+REMOVES = {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False}
+
+
+def own_tools(startup_config=None):
+    """The server's own tools, but for the worktree each one takes: name, description, the
+    properties of its arguments, the ones required, and its annotations."""
+    services_desc = (
+        "Names of services (or service groups) from ui-sandbox.json to start "
+        "beside the desktop on the sandbox's network."
+    )
+    image_desc = (
+        "Image to run: a project image from ui-sandbox.json, or a base image "
+        "(desktop, java-17, java-21, java-25). Defaults to ui-sandbox.json's image."
+    )
+    app_start_desc = (
+        "Starts a named application on the sandbox's display — either a recipe from "
+        "ui-sandbox.json (when command is omitted) or an ad hoc command — and waits until "
+        "its Swing agent answers (when enabled). Build on the host first. Recipes start at "
+        "the project root. Caller options override the recipe. Answers name, pid, log, "
+        "agentJar, agent (or null), pluginTools, and where applicable recipe, java, "
+        "idleTool, freshDir, and mcp."
+    )
+    app_name_desc = (
+        "The application's name (a recipe name in ui-sandbox.json when command is omitted): "
+        "letters, digits, '.', '_' and '-', from a letter or a digit."
+    )
+    log_service_desc = "A service's name from ui-sandbox.json, to read its container log."
+    agent_call_desc = (
+        "Calls a tool of the Swing agent by its name, including tools offered by an "
+        "application's plugin, and answers what the tool answers. Without tool, lists every "
+        "tool the running agent has, each with its description and the schema of its arguments."
+    )
+
+    if startup_config is not None:
+        if startup_config["services"]:
+            services_desc += f" Services: {_format_services_summary(startup_config['services'])}."
+            log_services = [
+                svc_name
+                for svc_name, svc in startup_config["services"].items()
+                if svc.get("kind") != "group"
+            ]
+            if log_services:
+                if len(log_services) > SHORT_LIST_LIMIT:
+                    log_service_desc += f" Services: {', '.join(log_services)} (run 'tools/ui help' for details)."
+                else:
+                    log_service_desc += f" Services: {', '.join(log_services)}."
+
+        image_desc = f"Image to run ({_format_images_summary(startup_config)})."
+
+        apps = startup_config["apps"]
+        if apps:
+            app_names = list(apps.keys())
+            if len(app_names) > SHORT_LIST_LIMIT:
+                suffix = f" Recipes: {', '.join(app_names)} (run 'tools/ui help' for details)."
+                app_start_desc += suffix
+                app_name_desc += suffix
+            else:
+                recipe_lines = "\n".join(_format_app_line(name, spec) for name, spec in apps.items())
+                app_start_desc += f"\nRecipes:\n{recipe_lines}"
+                app_name_desc += f" Recipes: {', '.join(app_names)}."
+
+            idle_tools = [
+                (app_name, spec["idleTool"])
+                for app_name, spec in apps.items()
+                if spec.get("idleTool")
+            ]
+            if idle_tools:
+                if len(idle_tools) > SHORT_LIST_LIMIT:
+                    names_only = ", ".join(tool for _, tool in idle_tools)
+                    agent_call_desc += f" Idle tools: {names_only} (run 'tools/ui help' for details)."
+                else:
+                    formatted = ", ".join(f"{tool} ({app_name})" for app_name, tool in idle_tools)
+                    agent_call_desc += f' Idle tools (call with {{"wait": true}}, then settle): {formatted}.'
+
+    return [
+        (
+            "sandbox_open",
+            "Opens the worktree's sandbox desktop (and any requested services) and returns its "
+            "display, applications, services, Swing agents, output directory, and a watch URL "
+            "when available. A first open on Linux builds the Docker images, which can take "
+            "minutes. A call answers within its time, with state starting, and sandbox_open "
+            "again waits on, and starts nothing twice. Already up, it answers at once.",
+            {
+                "size": {
+                    "type": "string",
+                    "description": (
+                        f"The display's size, <width>x<height>. It defaults to {DEFAULT_SIZE}. At "
+                        f"{DEFAULT_SIZE} a picture of the whole display reaches a model at full "
+                        "size, so its pixels are the display's. A running sandbox keeps its size."
+                    ),
+                    "pattern": r"^[1-9][0-9]{1,3}x[1-9][0-9]{1,3}$",
+                },
+                "services": {
+                    "type": "array",
+                    "description": services_desc,
+                    "items": {"type": "string", "pattern": SERVICE_NAME},
+                },
+                "image": {
+                    "type": "string",
+                    "description": image_desc,
+                    "pattern": IMAGE_NAME,
+                },
+                "share": {
+                    "type": "boolean",
+                    "description": (
+                        "Publish a permanently view-only Tailscale watch URL for the desktop "
+                        "(Linux with systemd and Tailscale) and return it in share, or why not "
+                        "in shareError."
+                    ),
+                    "default": False,
+                },
+            },
+            [],
+            ACTS,
+        ),
+        (
+            "sandbox_close",
+            "Stops the worktree's applications, services, and private desktop. Kept service "
+            "files and the output directory stay unless fresh is true.",
+            {
+                "fresh": {
+                    "type": "boolean",
+                    "description": "Remove kept service files (down --fresh).",
+                    "default": False,
+                },
+            },
+            [],
+            REMOVES,
+        ),
+        (
+            "sandbox_list",
+            "Lists every sandbox on this machine, whichever worktree it belongs to: its name, its "
+            "worktree, and whether its desktop runs. With a worktree, or a default one, also that "
+            "worktree's status, as sandbox_open answers it. It changes nothing.",
+            {},
+            [],
+            READ_ONLY,
+        ),
+        (
+            "mcp_url",
+            "Returns url, http://127.0.0.1:<port>/mcp, and port, at which an MCP client on this "
+            "machine reaches the MCP server of an application in the sandbox, and starts the "
+            "relay that leads there. When ui-sandbox.json configures recipe mcp.settings "
+            "templates, renders them and includes settings (mapping recipe name to rendered file). "
+            "The server must listen on 127.0.0.1 in the container on that same port. Each sandbox "
+            "has its own port, and the relay goes with the sandbox. Not in a VM guest.",
+            {},
+            [],
+            ACTS,
+        ),
+        (
+            "app_start",
+            app_start_desc,
+            {
+                "name": {
+                    "type": "string",
+                    "description": app_name_desc,
+                    "pattern": APP_NAME,
+                },
+                "command": {
+                    "type": "array",
+                    "description": (
+                        "Optional command and its arguments, each a string, as they are given to it: "
+                        'no shell reads them. Use ["bash", "-c", "..."] for one. Omit to run the '
+                        "recipe of that name from ui-sandbox.json."
+                    ),
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                },
+                "mcp": {
+                    "type": "boolean",
+                    "description": (
+                        "Enable the recipe's own MCP server (sets portVariable and/or renders its "
+                        "settings template into freshDir) and start the MCP relay."
+                    ),
+                    "default": False,
+                },
+                "java": {
+                    "type": "string",
+                    "description": (
+                        'Java runtime for the application: a feature version such as "17" or "25", '
+                        "a path in the project, or an absolute path in the image. Overrides a "
+                        "recipe's java."
+                    ),
+                    "minLength": 1,
+                },
+                "plugins": {
+                    "type": "string",
+                    "description": "A directory of plugins for the Swing agent, in the worktree: relative to its root, or absolute.",
+                },
+                "agent": {
+                    "type": "string",
+                    "description": (
+                        "A directory in the worktree with another build of the Swing agent, in place "
+                        "of the image's: for work on the agent itself."
+                    ),
+                },
+                "no_agent": {
+                    "type": "boolean",
+                    "description": "Give the application no Swing agent, and wait for none.",
+                    "default": False,
+                },
+                "env": {
+                    "type": "object",
+                    "description": (
+                        "More environment variables for the application, by name. Values travel "
+                        "through process environments, never on command lines. The sandbox's own, "
+                        "such as PATH, DISPLAY, JAVA_HOME, JAVA_TOOL_OPTIONS and those that begin "
+                        "with DESKTOP_, SCREEN_, VIDEO_, SWING_AGENT_ or UI_SANDBOX_, are refused."
+                    ),
+                    "propertyNames": {"pattern": VARIABLE_NAME},
+                    "additionalProperties": {"type": "string"},
+                },
+                "wait_seconds": {
+                    "type": "integer",
+                    "description": "How long to wait for the agent to answer.",
+                    "minimum": 0,
+                    "maximum": 30,
+                    "default": 30,
+                },
+            },
+            ["name"],
+            ACTS,
+        ),
+        (
+            "app_restart",
+            "Stops an application and starts it again the way app_start started it, with whatever "
+            "the build has put on disk by then: rebuild on the host, then restart. Answers as "
+            "app_start does.",
+            {"name": NAMED_APP},
+            ["name"],
+            ACTS,
+        ),
+        (
+            "app_stop",
+            "Stops an application: SIGTERM to its processes, then SIGKILL after 10 s. Answers name "
+            "and exitCode.",
+            {"name": NAMED_APP},
+            ["name"],
+            REMOVES,
+        ),
+        (
+            "app_logs",
+            "Returns the end of what an application or service printed, as text, or without a "
+            "name or service, the desktop container's output. An application's log is a file in "
+            "the output directory, and is there after the sandbox is closed.",
+            {
+                "name": NAMED_APP,
+                "service": {
+                    "type": "string",
+                    "description": log_service_desc,
+                    "pattern": SERVICE_NAME,
+                },
+                "tail": {
+                    "type": "integer",
+                    "description": "How many lines, from the end.",
+                    "minimum": 1,
+                    "maximum": 10000,
+                    "default": 100,
+                },
+            },
+            [],
+            READ_ONLY,
+        ),
+        (
+            "display_screenshot",
+            "Returns a PNG of the sandbox's display as a person sees it: every window, with its "
+            "menus, popups and dialogs. Positions are the display's pixels from its top left, as "
+            "the Swing agent's bounds and display_click's are. Needs no application." + PICTURE_NOTE,
+            {
+                "region": {
+                    "type": "array",
+                    "description": "A part of the display: [x, y, width, height].",
+                    "items": {"type": "integer", "minimum": 0},
+                    "minItems": 4,
+                    "maxItems": 4,
+                },
+                "scale": {
+                    "type": "number",
+                    "description": "Shrink the picture by this factor.",
+                    "minimum": 0.05,
+                    "maximum": 1.0,
+                    "default": 1.0,
+                },
+                "pointer": {"type": "boolean", "description": "Draw an arrow where the pointer is.", "default": False},
+                **PICTURE_PROPERTIES,
+            },
+            [],
+            READ_ONLY,
+        ),
+        (
+            "display_click",
+            "Moves the pointer to a point of the display and clicks there, whatever is there: a "
+            "menu, a popup, a dialog of any application. Answers done.",
+            {
+                "x": {"type": "integer", "description": "From the display's left.", "minimum": 0},
+                "y": {"type": "integer", "description": "From the display's top.", "minimum": 0},
+                "button": {"type": "string", "enum": ["left", "middle", "right"], "default": "left"},
+                "count": {"type": "integer", "description": "2 for a double click.", "minimum": 1, "maximum": 3, "default": 1},
+            },
+            ["x", "y"],
+            ACTS,
+        ),
+        (
+            "display_type",
+            "Types a text into whatever has the keyboard on the display. Line ends at its end are "
+            "not typed: press Return with display_key. Answers done.",
+            {"text": {"type": "string", "minLength": 1, "maxLength": 4000}},
+            ["text"],
+            ACTS,
+        ),
+        (
+            "display_key",
+            "Presses keys on the display one after another, into whatever has the keyboard: names "
+            "such as Return, Escape, Tab, F5, Down, or keys held together, such as ctrl+s or "
+            "ctrl+shift+Tab. Answers done.",
+            {
+                "keys": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "minItems": 1,
+                    "maxItems": 32,
+                }
+            },
+            ["keys"],
+            ACTS,
+        ),
+        (
+            "agent_call",
+            agent_call_desc,
+            {
+                "tool": {"type": "string", "description": "The tool's name, as the agent lists it.", "pattern": TOOL_NAME},
+                "arguments": {"type": "object", "description": "The tool's arguments."},
+                "app": APP_PROPERTY,
+            },
+            [],
+            ACTS,
+        ),
+    ]
+
+
+class Tools:
+    """The list of tools, made once, before any sandbox exists, and never changed after."""
+
+    def __init__(self, default_worktree, call_seconds, startup_config=None):
+        self.max_timeout_ms = max(1000, (call_seconds - 10) * 1000)
+
+        worktree = {"type": "string", "description": WORKTREE_DESCRIPTION}
+
+        if default_worktree is not None:
+            worktree["description"] += f" Left out, {default_worktree}."
+
+        self.listed = []
+        self.schemas = {}
+
+        # In the order of the plan: the sandbox, the applications, the agent's own tools, the
+        # display, and any tool of the agent.
+        for name, description, properties, required, annotations in own_tools(startup_config):
+            self.add(name, description, worktree, properties, required, annotations, default_worktree)
+
+            if name == "app_logs":
+                self.add_agent_tools(worktree, default_worktree)
+
+    def add_agent_tools(self, worktree, default_worktree):
+        descriptions = self.agent_descriptions()
+
+        for name, schema in self.agent_schemas().items():
+            properties = dict(schema.get("properties", {}))
+
+            if name == "screenshot":
+                properties.update(PICTURE_PROPERTIES)
+
+            properties["app"] = APP_PROPERTY
+
+            description = AGENT_PREFIX.format(name=name) + descriptions.get(name, "")
+
+            if name == "screenshot":
+                description += PICTURE_NOTE
+
+            annotations = ACTS if name == "perform" else READ_ONLY
+            required = [field for field in schema.get("required", ()) if field in properties]
+
+            self.add(name, description, worktree, properties, required, annotations, default_worktree, schema)
+
+    def add(self, name, description, worktree, properties, required, annotations, default, agent_schema=None):
+        schema = {"type": "object", "properties": {"worktree": worktree, **properties}}
+
+        # An agent's tool takes what its own schema lets it, and without the file of schemas,
+        # anything.
+        if agent_schema is None or agent_schema.get("additionalProperties") is False:
+            schema["additionalProperties"] = False
+
+        required = list(required)
+
+        if default is None and name != "sandbox_list":
+            required.insert(0, "worktree")
+
+        if required:
+            schema["required"] = required
+
+        self.listed.append({"name": name, "description": description, "inputSchema": schema, "annotations": annotations})
+
+        self.schemas[name] = (schema, agent_schema)
+
+    def agent_schemas(self):
+        """The schemas of the agent's own tools, from the file the agent's build writes, with
+        each wait bounded by what a call here may take."""
+        try:
+            with open(AGENT_SCHEMAS, encoding="utf-8") as file:
+                schemas = json.load(file)
+        except (OSError, ValueError) as e:
+            print(f"ui-mcp: can't read {AGENT_SCHEMAS}, so the agent's tools take any arguments: {e}", file=sys.stderr)
+            schemas = {}
+
+        found = {}
+
+        for name in AGENT_TOOLS:
+            schema = copy.deepcopy(schemas.get(name) or {"type": "object", "properties": {}})
+            timeout = schema.get("properties", {}).get("timeout_ms")
+
+            if isinstance(timeout, dict):
+                timeout["maximum"] = min(timeout.get("maximum", self.max_timeout_ms), self.max_timeout_ms)
+
+            if not schemas:
+                schema.pop("additionalProperties", None)
+
+            found[name] = schema
+
+        return found
+
+    def agent_descriptions(self):
+        """The descriptions of the agent's own tools, from the file the agent's build writes."""
+        try:
+            with open(AGENT_DESCRIPTIONS, encoding="utf-8") as file:
+                descriptions = json.load(file)
+        except (OSError, ValueError) as e:
+            print(
+                f"ui-mcp: can't read {AGENT_DESCRIPTIONS}, so the agent's tools have short descriptions: {e}",
+                file=sys.stderr,
+            )
+            descriptions = {}
+
+        if not isinstance(descriptions, dict):
+            return {}
+
+        return {name: descriptions[name] for name in AGENT_TOOLS if isinstance(descriptions.get(name), str)}
+
+
+# ---- the server
+
+
+class Output:
+    """Standard output, where every message to the client goes, one to a line."""
+
+    def __init__(self, trace):
+        self.lock = threading.Lock()
+        self.trace = trace
+
+        # What runs when the client has gone: the server sets it.
+        self.gone = lambda: os._exit(0)
+
+    def send(self, message):
+        line = compact(message) + "\n"
+
+        with self.lock:
+            try:
+                sys.stdout.buffer.write(line.encode("utf-8"))
+                sys.stdout.buffer.flush()
+            except (BrokenPipeError, ValueError):
+                # The client has gone, and with it everything there was to do.
+                self.gone()
+
+        self.traced("out", message)
+
+    def notify(self, method, params):
+        self.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def traced(self, direction, message):
+        if self.trace is None:
+            return
+
+        entry = {"at": round(time.time(), 3), direction: sanitize_trace(message)}
+
+        with self.lock:
+            self.trace.write(compact(entry) + "\n")
+            self.trace.flush()
+
+
+PASSWORD_FRAGMENT = re.compile(r"(#password=)[^\s\"'\\]+")
+
+
+def sanitize_trace(message):
+    """Replaces inline picture data with its size and redacts viewer password fragments."""
+    if isinstance(message, dict):
+        if message.get("type") == "image" and isinstance(message.get("data"), str):
+            return {**message, "data": f"<{len(message['data'])} characters of Base64>"}
+
+        return {key: sanitize_trace(value) for key, value in message.items()}
+
+    if isinstance(message, list):
+        return [sanitize_trace(value) for value in message]
+
+    if isinstance(message, str):
+        return PASSWORD_FRAGMENT.sub(r"\1<redacted>", message)
+
+    return message
+
+
+def error(request_id, code, message):
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+
+
+def is_request(message):
+    return isinstance(message, dict) and message.get("jsonrpc") == "2.0" and isinstance(message.get("method"), str)
+
+
+def is_id(value):
+    """Whether a value may be a request's id: a text, a number or null."""
+    return value is None or (isinstance(value, (str, int, float)) and not isinstance(value, bool))
+
+
+class Server:
+    def __init__(self, default_worktree, call_seconds, trace):
+        self.call_seconds = call_seconds
+        self.output = Output(trace)
+        self.output.gone = self.end
+        self.calls = {}
+
+        # Reentrant: a signal's handler runs on the thread that reads the input, which may hold
+        # it at that moment, and takes it again.
+        self.calls_lock = threading.RLock()
+
+        # Serve the repository of --worktree, or of the startup working directory. Without one,
+        # or with a default worktree that is no worktree of it, the server does not start.
+        origin = os.path.abspath(default_worktree) if default_worktree is not None else os.getcwd()
+        origin_candidates = [origin, os.path.realpath(origin)]
+        if default_worktree is None and os.environ.get("PWD"):
+            try:
+                if os.path.samefile(os.environ["PWD"], origin):
+                    origin_candidates.append(os.environ["PWD"])
+            except OSError:
+                pass
+        for cand in origin_candidates:
+            if CONFIG.has_build_ui_segment(cand):
+                sys.exit(f"ui-mcp: {cand} is inside build/ui/, which is sandbox output and not a project directory")
+        try:
+            self.repository = Repository(origin)
+        except Failure as e:
+            sys.exit(f"ui-mcp: {e}")
+
+        self.default_worktree = None
+
+        if default_worktree is not None:
+            found = repository_of(origin)
+
+            if found is None:
+                sys.exit(f"ui-mcp: --worktree {default_worktree} is not in a git worktree")
+
+            project = find_project_in_worktree(os.path.realpath(origin), found[0]) or found[0]
+
+            try:
+                self.default_worktree, _ = self.repository.resolve_worktree(project)
+            except Failure as e:
+                sys.exit(f"ui-mcp: --worktree {default_worktree}: {e}")
+
+        self.startup_config = self._load_startup_config(origin)
+        self.tools = Tools(self.default_worktree, call_seconds, startup_config=self.startup_config)
+
+    def _load_startup_config(self, origin):
+        """Loads ui-sandbox.json for the default worktree (or startup working directory) to
+        build project-specific instructions and tool descriptions. On absence or error, logs
+        problems to stderr and returns None so the server falls back to generic text."""
+        if self.default_worktree is not None:
+            project_root = self.default_worktree
+        else:
+            project_root = find_project_in_worktree(os.path.realpath(origin), self.repository.home)
+
+        if project_root is None:
+            print(
+                f"ui-mcp: no {CONFIG.CONFIG_FILE} found for {origin}; using generic instructions",
+                file=sys.stderr,
+            )
+            return None
+
+        if in_sandbox_output(project_root, self.repository.home):
+            print(
+                f"ui-mcp: {project_root} is inside build/ui/; using generic instructions",
+                file=sys.stderr,
+            )
+            return None
+
+        config_path = os.path.join(project_root, CONFIG.CONFIG_FILE)
+        if not os.path.lexists(config_path):
+            print(
+                f"ui-mcp: no {CONFIG.CONFIG_FILE} in {project_root}; using generic instructions",
+                file=sys.stderr,
+            )
+            return None
+
+        config_status, _ = CONFIG.resolve_trusted_path(project_root, CONFIG.CONFIG_FILE)
+        if config_status == "build_ui":
+            print(
+                f"ui-mcp: {config_path} resolves through build/ui/; using generic instructions",
+                file=sys.stderr,
+            )
+            return None
+        if config_status == "outside":
+            print(
+                f"ui-mcp: {config_path} resolves outside {project_root}; using generic instructions",
+                file=sys.stderr,
+            )
+            return None
+        if config_status == "loop":
+            print(
+                f"ui-mcp: {config_path} has too many symbolic links; using generic instructions",
+                file=sys.stderr,
+            )
+            return None
+
+        if not os.path.isfile(config_path):
+            print(
+                f"ui-mcp: {config_path} is not a regular file; using generic instructions",
+                file=sys.stderr,
+            )
+            return None
+
+        try:
+            return CONFIG.load(project_root)
+        except CONFIG.ConfigError as exc:
+            for problem in exc.problems:
+                print(problem, file=sys.stderr)
+            return None
+
+    def instructions(self):
+        named = (
+            f"A call that names no worktree is for {self.default_worktree}."
+            if self.default_worktree
+            else "Every call names its worktree: the absolute path of the worktree's or nested project's root."
+        )
+
+        cfg = self.startup_config
+        if cfg is None:
+            return (
+                "Tools for a worktree's UI sandbox: a private desktop in a Docker container, where an "
+                "application runs with the Swing agent (or driven by display pixels alone), and nothing "
+                f"shows on the developer's own desktop. {named}\n\n"
+                "Call sandbox_open first. Build on the host, then app_start the build's output. "
+                "observe, locate, describe, read, perform, settle and screenshot are the Swing agent's "
+                "own tools; display_screenshot, display_click, display_type and display_key work on the "
+                "whole display, for menus, popups and dialogs. An application's plugin may offer "
+                "additional tools; agent_call calls one by name, and without a tool lists them. "
+                f"{EVIDENCE_RULE} Every call answers within {self.call_seconds} s; a longer wait is a "
+                "second call. Call sandbox_close when you finish."
+            )
+
+        paragraphs = [
+            f"Tools for the UI sandbox of {cfg['name']}: a private desktop in a Docker container, "
+            f"where applications run and nothing shows on the developer's own desktop. {named}"
+        ]
+
+        apps = cfg["apps"]
+        app_lines = []
+        if apps:
+            app_names = list(apps.keys())
+            if len(app_names) > SHORT_LIST_LIMIT:
+                app_lines.append(
+                    "Call sandbox_open first. Build on the host, then app_start an application by its "
+                    f"name: {', '.join(app_names)} (run 'tools/ui help' for details)."
+                )
+            else:
+                app_lines.append("Call sandbox_open first. Build on the host, then app_start an application by its name:")
+                for app_name, app_spec in apps.items():
+                    app_lines.append(_format_app_line(app_name, app_spec))
+        else:
+            app_lines.append("Call sandbox_open first. Build on the host, then app_start the build's output.")
+
+        tools_line = (
+            "observe, locate, describe, read, perform, settle and screenshot are the Swing agent's "
+            "tools, for an application that has it; display_screenshot, display_click, display_type "
+            "and display_key work on the whole display, for any window, menus and dialogs included."
+        )
+        if any(spec.get("idleTool") for spec in apps.values()):
+            tools_line += (
+                ' After starting background work in an app that declares an idle tool, use agent_call with its '
+                'idle tool and {"wait": true}, then settle.'
+            )
+        tools_line += " agent_call without a tool lists the plugin's tools."
+        app_lines.append(tools_line)
+        paragraphs.append("\n".join(app_lines))
+
+        image_clause = _format_images_summary(cfg)
+        if cfg["services"]:
+            services_clause = f"services: {_format_services_summary(cfg['services'])}"
+            paragraphs.append(f"sandbox_open takes {services_clause}; and {image_clause}.")
+        else:
+            paragraphs.append(f"sandbox_open takes {image_clause}.")
+
+        paragraphs.append(EVIDENCE_RULE)
+        paragraphs.append(
+            f"Every call answers within {self.call_seconds} s; a longer wait is a second call. "
+            "Call sandbox_close when you finish."
+        )
+
+        if cfg["notes"]:
+            paragraphs.append("Notes: " + " ".join(cfg["notes"]))
+
+        return "\n\n".join(paragraphs)
+
+    # ---- requests
+
+    def serve(self):
+        for line in sys.stdin.buffer:
+            if not line.strip():
+                continue
+
+            try:
+                message = loads(line)
+            except ValueError as e:
+                self.output.traced("in", line.decode("utf-8", "replace"))
+                self.output.send(error(None, PARSE_ERROR, f"Parse error: {e}"))
+                continue
+
+            self.output.traced("in", message)
+            self.receive(message)
+
+        # The client has closed its side: what still runs for it is stopped.
+        self.stop_calls()
+
+    def receive(self, message):
+        """Takes in one message, in the order they come. A request is answered on a thread of
+        its own, so that a ping or a cancellation is not held up behind a call that takes a
+        while; its call is registered here, before that thread starts. A notification is
+        handled here: a cancellation that comes straight after its request finds the call."""
+        if isinstance(message, list):
+            if not message:
+                self.output.send(error(None, INVALID_REQUEST, "Invalid request: a batch holds at least one message"))
+                return
+
+            calls = [self.register(item) for item in message]
+            threading.Thread(target=self.answer_batch, args=(message, calls), daemon=True).start()
+            return
+
+        if is_request(message) and "id" in message:
+            call = self.register(message)
+            threading.Thread(target=self.answer_one, args=(message, call), daemon=True).start()
+            return
+
+        answer = self.answer(message, None)
+
+        if answer is not None:
+            self.output.send(answer)
+
+    def register(self, message):
+        """The call a request of tools/call is, made and known under the request's id before
+        it runs. None for any other message."""
+        if not (is_request(message) and message["method"] == "tools/call" and is_id(message.get("id", False))):
+            return None
+
+        params = message.get("params")
+        meta = params.get("_meta") if isinstance(params, dict) else None
+        call = Call(self, meta.get("progressToken") if isinstance(meta, dict) else None)
+
+        with self.calls_lock:
+            self.calls[compact(message["id"])] = call
+
+        return call
+
+    def answer_one(self, message, call):
+        answer = self.answer(message, call)
+
+        if answer is not None:
+            self.output.send(answer)
+
+    def answer_batch(self, messages, calls):
+        answers = [answer for answer in map(self.answer, messages, calls) if answer is not None]
+
+        if answers:
+            self.output.send(answers)
+
+    def answer(self, message, call):
+        """The response to one message, or None for a notification and a cancelled request."""
+        try:
+            return self.response(message, call)
+        finally:
+            if call is not None:
+                with self.calls_lock:
+                    if self.calls.get(compact(message["id"])) is call:
+                        del self.calls[compact(message["id"])]
+
+    def response(self, message, call):
+        if not is_request(message):
+            if isinstance(message, dict) and "method" not in message and ("result" in message or "error" in message):
+                # An answer to a request of the server's. It sends none.
+                return None
+
+            return error(None, INVALID_REQUEST, "Invalid request")
+
+        method = message["method"]
+        params = message.get("params")
+
+        if "id" not in message:
+            if method == "notifications/cancelled" and isinstance(params, dict):
+                with self.calls_lock:
+                    cancelled = self.calls.get(compact(params.get("requestId")))
+
+                if cancelled is not None:
+                    cancelled.cancel()
+
+            return None
+
+        request_id = message["id"]
+
+        if not is_id(request_id):
+            return error(None, INVALID_REQUEST, "Invalid request: an id is a text, a number or null")
+
+        if params is None:
+            params = {}
+
+        if not isinstance(params, dict):
+            return error(request_id, INVALID_PARAMS, "Invalid params: params is an object")
+
+        # A request in the revision without a handshake carries the revision in its _meta, and
+        # its result says what kind it is and who answers. One of a revision with a handshake
+        # gets the result as that revision has it.
+        meta = params.get("_meta")
+        stateless = isinstance(meta, dict) and meta.get(PROTOCOL_VERSION) == STATELESS
+
+        try:
+            result = self.result(method, params, call, stateless)
+        except Cancelled:
+            return None
+        except RpcError as e:
+            return error(request_id, e.code, str(e))
+        except Exception as e:  # A request is answered, whatever happened.
+            print(f"ui-mcp: {method} failed: {e!r}", file=sys.stderr)
+            return error(request_id, INTERNAL_ERROR, f"Internal error: {e}")
+
+        if stateless:
+            result = {"resultType": "complete", **result, "_meta": {SERVER_INFO: self.server_info()}}
+
+        return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+    def stop_calls(self):
+        """Cancels every call in flight, and stops what each runs, within a few seconds: before
+        the server ends, which would leave them running."""
+        with self.calls_lock:
+            calls = list(self.calls.values())
+
+        processes = [process for call in calls for process in call.cancel()]
+        deadline = time.monotonic() + 3
+
+        for process in processes:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=max(0, deadline - time.monotonic()))
+
+        # A group may outlive its leader, and keeps the leader's number while it does.
+        for process in processes:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+
+    def end(self, *_):
+        """Ends the server, on a signal or when its client has gone, and what its calls run with
+        it. The open of a sandbox runs on: it is no call's."""
+        self.stop_calls()
+
+        os._exit(0)
+
+    def server_info(self):
+        return {"name": NAME, "title": "UI sandbox", "version": VERSION}
+
+    def result(self, method, params, call, stateless):
+        if method == "initialize":
+            asked = params.get("protocolVersion")
+
+            return {
+                "protocolVersion": asked if asked in HANDSHAKE_REVISIONS else HANDSHAKE_REVISIONS[0],
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": self.server_info(),
+                "instructions": self.instructions(),
+            }
+
+        if method == "server/discover":
+            return {
+                "supportedVersions": [STATELESS, *HANDSHAKE_REVISIONS],
+                "capabilities": {"tools": {"listChanged": False}},
+                "instructions": self.instructions(),
+                "ttlMs": 0,
+                "cacheScope": "private",
+            }
+
+        if method == "ping":
+            return {}
+
+        if method == "tools/list":
+            if params.get("cursor") is not None:
+                raise RpcError(INVALID_PARAMS, "Invalid params: the list is one page, and has no cursor")
+
+            # How long a list may be kept is said in the revision without a handshake, and only
+            # there.
+            return {"tools": self.tools.listed, **({"ttlMs": 0, "cacheScope": "private"} if stateless else {})}
+
+        if method == "tools/call":
+            return self.call(params, call)
+
+        raise RpcError(METHOD_NOT_FOUND, f"Method not found: {method}")
+
+    def call(self, params, call):
+        name = params.get("name")
+        arguments = params.get("arguments")
+
+        if name not in self.tools.schemas:
+            raise RpcError(INVALID_PARAMS, f"Unknown tool: {name}")
+
+        if arguments is None:
+            arguments = {}
+
+        if not isinstance(arguments, dict):
+            raise RpcError(INVALID_PARAMS, "Invalid params: a tool's arguments are an object")
+
+        call.arguments = arguments
+
+        try:
+            result = getattr(self, "tool_" + name, self.agent_tool)(call, name)
+        except Failure as e:
+            result = text_result(str(e), is_error=True)
+        except Cancelled:
+            raise
+        except Exception as e:
+            # A fault of this server's. The model reads it as the tool's failure, and the
+            # server's log has it too.
+            print(f"ui-mcp: {name} failed: {e!r}", file=sys.stderr)
+
+            result = text_result(f"{name} failed in the server, ui-mcp: {e!r}", is_error=True)
+
+        # A request that was cancelled is not answered, whatever it came to.
+        if call.cancelled:
+            raise Cancelled()
+
+        return result
+
+    def checked(self, call, name):
+        """The call's arguments, once they are what the tool's schema says, and the root of the
+        worktree they name."""
+        schema, agent_schema = self.tools.schemas[name]
+        given = call.arguments
+
+        if agent_schema is not None:
+            # The agent checks its own arguments. Only the ones this server adds are checked here.
+            added = {key: schema["properties"][key] for key in ("worktree", "app", "name", "caption") if key in schema["properties"]}
+            schema = {"type": "object", "properties": added}
+            given = {key: value for key, value in given.items() if key in added}
+
+        # A worktree that is missing is for call.worktree() to explain.
+        schema = {**schema, "required": [field for field in schema.get("required", ()) if field != "worktree"]}
+        problem = check(given, schema)
+
+        if problem:
+            raise Failure(f"{name}: {problem}")
+
+        if "caption" in schema["properties"] and ("name" in given) != ("caption" in given):
+            raise Failure(f"{name}: give name and caption together, for a picture kept as evidence, or neither")
+
+        if name != "sandbox_list" or "worktree" in call.arguments:
+            call.worktree()
+        elif self.default_worktree is not None and os.path.isfile(os.path.join(self.default_worktree, "ui-sandbox.json")):
+            call.worktree()
+
+        return call.arguments
+
+    # ---- the sandbox
+
+    def tool_sandbox_open(self, call, name):
+        arguments = self.checked(call, name)
+
+        status = call.status()
+        size = arguments.get("size")
+        up = [] if size is None and status.get("backend") in ("macos", "windows") else ["--size", size or DEFAULT_SIZE]
+
+        requested_services = list(arguments.get("services") or [])
+        for svc in requested_services:
+            up += ["--service", svc]
+
+        requested_image = arguments.get("image")
+        if requested_image:
+            up += ["--image", requested_image]
+
+        opening = Opening(call, status["sandbox"])
+        notes = []
+
+        record = opening.begin(up)
+
+        if record["arguments"] != up:
+            notes.append(f"A sandbox_open with {' '.join(record['arguments'])} was already under way, and this one waits for it.")
+
+        while True:
+            # Answered a few seconds before the call's time is out, whatever the state then.
+            code = opening.wait(record)
+
+            if code is None:
+                return text_result(
+                    {
+                        "sandbox": status["sandbox"],
+                        "root": call.root,
+                        "state": "starting",
+                        "since": record["startedAt"],
+                        "seconds": round(time.time() - record["started"]),
+                        "log": opening.log(record),
+                        "lastLines": opening.last_lines(record, 5),
+                        "next": "Call sandbox_open again to wait for it: it starts nothing twice.",
+                        **({"notes": notes} if notes else {}),
+                    }
+                )
+
+            if code != 0:
+                said = "\n".join(opening.last_lines(record, 30)).strip()
+
+                raise Failure(f"tools/ui up failed, with exit code {code}. It said, at its end:\n{said}")
+
+            answer = call.status()
+
+            # An open that joined an in-flight up without its services starts them now.
+            passed_services = set(flag_values(record["arguments"], "--service"))
+            running_services = {
+                entry["name"]
+                for entry in (answer.get("services") or [])
+                if isinstance(entry, dict) and entry.get("state") == "running" and isinstance(entry.get("name"), str)
+            }
+            missing = [svc for svc in requested_services if svc not in passed_services and svc not in running_services]
+
+            if missing:
+                notes.append(
+                    f"The sandbox_open this call waited for did not request {', '.join(missing)}, so this call started them."
+                )
+                record = opening.begin(up)
+                continue
+
+            # If this call asked for a specific image and the joined up did not, let `tools/ui up`
+            # confirm the image or fail cleanly naming what runs.
+            if requested_image and requested_image not in flag_values(record["arguments"], "--image"):
+                record = opening.begin(up)
+                continue
+
+            break
+
+        notes += opening.notes(record)
+
+        shown = answer.get("desktop")
+        if (status.get("backend") not in ("macos", "windows") and size and isinstance(shown, dict)
+                and f"{shown.get('width')}x{shown.get('height')}" != size):
+            notes.append(
+                f"The display is {shown.get('width')}x{shown.get('height')}, not {size}: the sandbox "
+                "was up already. sandbox_close, then sandbox_open, to change it."
+            )
+
+        answer["seconds"] = round(time.time() - record["started"])
+
+        # Only return a share credential when the caller explicitly requested share: true.
+        answer.pop("share", None)
+
+        if arguments.get("share"):
+            try:
+                shared = call.ui("watch", "--share")
+            except Failure as exc:
+                answer["shareError"] = str(exc)
+            else:
+                if shared.ok:
+                    share_url = shared.out.strip()
+                    if share_url:
+                        answer["share"] = share_url
+                    else:
+                        answer["shareError"] = "tools/ui watch --share printed no URL"
+                else:
+                    answer["shareError"] = (
+                        shared.err.strip()
+                        or shared.out.strip()
+                        or f"tools/ui watch --share exited with {shared.code}"
+                    )
+
+        if notes:
+            answer["notes"] = notes
+
+        return text_result(answer)
+
+    def tool_sandbox_close(self, call, name):
+        arguments = self.checked(call, name)
+
+        status = call.status()
+        sandbox = status["sandbox"]
+        opening = Opening(call, sandbox)
+        down_args = ["down", "--fresh"] if arguments.get("fresh") else ["down"]
+
+        # Under the lock of the sandbox's lifecycle: no open starts between the end of the one
+        # that runs and the sandbox going down.
+        with opening.locked():
+            opening.stop()
+            call.must(*down_args)
+
+            if status.get("backend") in ("macos", "windows"):
+                remaining = [] if call.status().get("state") == "down" else ["an active VM sandbox"]
+            else:
+                # Ask Docker again in case tools/ui predates the check for Docker availability.
+                remaining = docker_holds(sandbox)
+
+        if remaining:
+            if status.get("backend") in ("macos", "windows"):
+                raise Failure(f"The VM sandbox of {call.root} is still active: call sandbox_close again.")
+            raise Failure(f"tools/ui down said the sandbox of {call.root} is down, and Docker still has {', '.join(remaining)}: call sandbox_close again.")
+
+        output = output_directory(call.root, sandbox)
+
+        return text_result(
+            {
+                "sandbox": sandbox,
+                "root": call.root,
+                "state": "down",
+                "output": output,
+                "evidence": len(evidence_in(output)),
+            }
+        )
+
+    def tool_sandbox_list(self, call, name):
+        self.checked(call, name)
+
+        # A list without a worktree uses the server's environment. The other tools
+        # identify the backend from the status of their worktree.
+        backend = os.environ.get("UI_SANDBOX_BACKEND") or "linux"
+        if backend in ("macos", "windows"):
+            listed = list_vm_sandboxes(call, backend)
+        elif backend == "linux":
+            listed = list_sandboxes()
+        else:
+            raise Failure("UI_SANDBOX_BACKEND must be linux, macos or windows")
+
+        for sandbox in listed:
+            sandbox["yours"] = call.root is not None and sandbox["root"] == call.root
+
+        answer = {"sandboxes": listed}
+        if call.root is not None:
+            status = call.status()
+            status["state"] = call.state_of(status)
+            status.pop("share", None)
+            answer["status"] = status
+
+        return text_result(answer)
+
+    def tool_mcp_url(self, call, name):
+        self.checked(call, name)
+
+        ran = call.ui("mcp", "--json")
+        if ran.ok:
+            parsed = parse_json(ran.out.strip())
+            if isinstance(parsed, dict) and "url" in parsed:
+                answer = {"url": parsed["url"]}
+                if "port" in parsed:
+                    answer["port"] = parsed["port"]
+                if isinstance(parsed.get("settings"), dict) and parsed["settings"]:
+                    answer["settings"] = parsed["settings"]
+                return text_result(answer)
+
+        # Fall back to plain `mcp` for older worktrees' tools/ui without `--json`.
+        url = call.must("mcp").out.strip()
+        answer = {"url": url}
+        matched = re.search(r":(\d+)(?:/|$)", url)
+        if matched:
+            answer["port"] = int(matched.group(1))
+
+        return text_result(answer)
+
+    # ---- the applications
+
+    def tool_app_start(self, call, name):
+        arguments = self.checked(call, name)
+
+        if arguments.get("agent") and arguments.get("no_agent"):
+            raise Failure("app_start: give agent or no_agent, not both")
+
+        started = ["app", "start", arguments["name"]]
+
+        if arguments.get("mcp"):
+            started.append("--mcp")
+
+        if arguments.get("java"):
+            started += ["--java", arguments["java"]]
+
+        if arguments.get("agent"):
+            started += ["--agent", directory_in(call.root, "agent", arguments["agent"])]
+
+        if arguments.get("no_agent"):
+            started.append("--no-agent")
+
+        if arguments.get("plugins"):
+            started += ["--plugins", directory_in(call.root, "plugins", arguments["plugins"])]
+
+        extra_env = {}
+        for variable, value in (arguments.get("env") or {}).items():
+            if variable in SANDBOX_VARIABLES or variable.startswith(SANDBOX_PREFIXES):
+                raise Failure(sandbox_variable(variable))
+
+            extra_env[APP_ENV_PREFIX + variable] = value
+            started += ["--env", variable]
+
+        if "wait_seconds" in arguments:
+            started += ["--wait", str(arguments["wait_seconds"])]
+
+        if "command" in arguments:
+            started += ["--", *arguments["command"]]
+
+        return self.launched(call, call.must(*started, env=extra_env or None, if_stopped=MAY_HAVE_STARTED))
+
+    def tool_app_restart(self, call, name):
+        arguments = self.checked(call, name)
+
+        return self.launched(call, call.must("app", "restart", arguments["name"], if_stopped=MAY_HAVE_STARTED))
+
+    def launched(self, call, ran):
+        """What app_start and app_restart answer: what tools/ui printed, with what it said on
+        the side, and the names of the agent's tools beyond its own."""
+        answer = ran.json()
+
+        if ran.notes():
+            answer["notes"] = ran.notes()
+
+        agent = answer.get("agent")
+
+        if isinstance(agent, dict) and isinstance(agent.get("port"), int):
+            listed = call.ui("tools", "--port", str(agent["port"]), seconds=10)
+
+            if listed.ok:
+                names = [tool.get("name") for tool in listed.json_lines() if isinstance(tool, dict)]
+                answer["pluginTools"] = [tool for tool in names if tool not in AGENT_TOOLS]
+
+        return text_result(answer)
+
+    def tool_app_stop(self, call, name):
+        arguments = self.checked(call, name)
+        ran = call.must("app", "stop", arguments["name"])
+        answer = ran.json()
+
+        if ran.notes():
+            answer["notes"] = ran.notes()
+
+        return text_result(answer)
+
+    def tool_app_logs(self, call, name):
+        arguments = self.checked(call, name)
+
+        if "name" in arguments and "service" in arguments:
+            raise Failure("app_logs: give name or service, not both")
+
+        if "service" in arguments:
+            logs = ["service", "logs", arguments["service"], "--tail", str(arguments.get("tail", 100))]
+        else:
+            logs = ["logs"] + ([arguments["name"]] if "name" in arguments else [])
+            logs += ["--tail", str(arguments.get("tail", 100))]
+
+        text = call.must(*logs).out
+
+        if len(text) > LOG_CHARACTERS:
+            text = f"(the first {len(text) - LOG_CHARACTERS} characters are left out)\n" + text[-LOG_CHARACTERS:]
+
+        return text_result(text or "(nothing yet)")
+
+    # ---- the display
+
+    def tool_display_screenshot(self, call, name):
+        arguments = self.checked(call, name)
+
+        with Picture(call, "display_screenshot", arguments) as picture:
+            shot = ["shot", "--out", picture.taking]
+            region = arguments.get("region")
+            scale = arguments.get("scale", 1.0)
+
+            if region is not None:
+                shot += ["--region", ",".join(map(str, region))]
+
+            if scale < 1:
+                if region is not None:
+                    width, height = region[2], region[3]
+                else:
+                    display = call.must("desktop", "health").json()["display"]
+                    width, height = display["width"], display["height"]
+
+                shot += ["--to", f"{max(1, round(width * scale))}x{max(1, round(height * scale))}"]
+
+            if arguments.get("pointer"):
+                shot.append("--pointer")
+
+            call.must(*shot)
+
+            return picture.result([], {"region": region} if region else {})
+
+    def tool_display_click(self, call, name):
+        arguments = self.checked(call, name)
+
+        click = ["click", str(arguments["x"]), str(arguments["y"])]
+
+        if "button" in arguments:
+            click += ["--button", arguments["button"]]
+
+        if "count" in arguments:
+            click += ["--count", str(arguments["count"])]
+
+        return text_result(call.must(*click).json())
+
+    def tool_display_type(self, call, name):
+        arguments = self.checked(call, name)
+
+        # On standard input, the text is in no command line.
+        return text_result(call.must("type", "--stdin", stdin=arguments["text"]).json())
+
+    def tool_display_key(self, call, name):
+        arguments = self.checked(call, name)
+
+        return text_result(call.must("key", "--", *arguments["keys"]).json())
+
+    # ---- the Swing agent
+
+    def agent_tool(self, call, name):
+        """One of the Swing agent's own tools: its arguments, but for this server's, go to the
+        agent as they are, and its answer comes back as it is."""
+        arguments = self.checked(call, name)
+        own = ("worktree", "app", "name", "caption") if name == "screenshot" else ("worktree", "app")
+        given = {key: value for key, value in arguments.items() if key not in own}
+
+        self.bound(name, given)
+
+        port = call.agent_port(arguments.get("app"))
+
+        if name != "screenshot":
+            return text_result(call.agent(port, name, given).out.strip())
+
+        with Picture(call, "screenshot", arguments) as picture:
+            ran = call.agent(port, "screenshot", given, png=picture.taking)
+
+            return picture.result([{"type": "text", "text": ran.out.strip()}], {})
+
+    def tool_agent_call(self, call, name):
+        arguments = self.checked(call, name)
+        port = call.agent_port(arguments.get("app"))
+        tool = arguments.get("tool")
+
+        if tool is None:
+            listed = call.must("tools", "--port", str(port)).json_lines()
+            return text_result({"tools": listed})
+
+        given = arguments.get("arguments") or {}
+        self.bound(tool, given)
+
+        return text_result(call.agent(port, tool, given).out.strip())
+
+    def bound(self, tool, given):
+        """Refuses a wait that can't end within a call's time. agent-call waits for the agent
+        a few seconds longer than timeout_ms, and its own message comes back before then."""
+        timeout = given.get("timeout_ms")
+
+        if isinstance(timeout, (int, float)) and timeout > self.tools.max_timeout_ms:
+            raise Failure(
+                f"{tool}: timeout_ms is at most {self.tools.max_timeout_ms} here, where every call "
+                f"answers within {self.call_seconds} s. To wait longer, call again."
+            )
+
+
+# What a call that starts an application says when it was stopped: the application may have
+# started in the container all the same, as one does when its call is cancelled.
+MAY_HAVE_STARTED = (
+    " The application may have started all the same: sandbox_list with this worktree lists the "
+    "sandbox's applications, app_logs shows what it printed, and app_stop stops it."
+)
+
+
+def flag_values(arguments, flag):
+    """Returns every value following `flag` in a CLI argument list."""
+    values = []
+    idx = 0
+    while idx < len(arguments) - 1:
+        if arguments[idx] == flag:
+            values.append(arguments[idx + 1])
+            idx += 2
+        else:
+            idx += 1
+    return values
+
+
+def directory_in(root, what, given):
+    """A directory a call names, relative to the worktree's root or absolute, as it is once its
+    links are followed: which must be in the worktree, as the container has nothing else."""
+    path = os.path.realpath(os.path.join(root, given))
+
+    if not inside(path, root):
+        raise Failure(f"app_start: {what} is a directory in the worktree {root}, and {given} is {path}, which is not")
+
+    if not os.path.isdir(path):
+        raise Failure(f"app_start: {what}: {given} is not a directory: has it been built?")
+
+    return path
+
+
+def sandbox_variable(variable):
+    """Why a variable of the sandbox's own is refused, and what to do instead."""
+    if variable == "JAVA_HOME":
+        return "app_start: JAVA_HOME is the sandbox's own: name the Java in java."
+
+    if variable == "JAVA_TOOL_OPTIONS":
+        return (
+            "app_start: JAVA_TOOL_OPTIONS is the sandbox's own: it gives the application the Swing "
+            "agent. Give JVM options in the command, as java -Dname=value, or for a launcher script "
+            "in the variable it reads, such as JAVA_OPTS."
+        )
+
+    return f"app_start: {variable} is the sandbox's own, and the start or the Swing agent depends on it: it can't be given in env."
+
+
+def docker_holds(sandbox):
+    """The containers and networks Docker still has of a sandbox, by the label tools/ui gives
+    them. Fails when Docker can't say."""
+    held = []
+
+    for kind, listed in ((["ps", "--all"], "{{.Names}}"), (["network", "ls"], "{{.Name}}")):
+        try:
+            ran = subprocess.run(
+                ["docker", *kind, "--filter", f"label=ui-sandbox.sandbox={sandbox}", "--format", listed],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            raise Failure(f"Docker could not be asked whether the sandbox {sandbox} is gone: {e}") from e
+
+        if ran.returncode != 0:
+            raise Failure(f"Docker does not answer, so whether the sandbox {sandbox} is gone is not known: {ran.stderr.strip()}")
+
+        held += ran.stdout.split()
+
+    return held
+
+
+# ---- pictures
+
+
+class Picture:
+    """A picture a call takes, as a block: the file it is taken into, in the sandbox's output
+    directory, and the file it is kept as. What the block leaves of a picture that it did not
+    keep is removed as it ends."""
+
+    def __init__(self, call, tool, arguments):
+        self.call = call
+        self.tool = tool
+        self.name = arguments.get("name")
+        self.caption = arguments.get("caption")
+
+        sandbox = call.status("--sandbox-only")["sandbox"]
+        if not isinstance(sandbox, str) or not re.fullmatch(APP_NAME, sandbox):
+            raise Failure("Invalid sandbox name in tools/ui status")
+        output = output_directory(call.root, sandbox)
+        self.shots = os.path.join(output, "shots")
+        self.lock = os.path.join(host_directory(call.root, sandbox), "evidence.lock")
+
+        if self.name is None:
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+            kind = "display" if tool == "display_screenshot" else "screenshot"
+            self.file = os.path.join(self.shots, f"{stamp[:-4]}Z-{kind}.png")
+        else:
+            self.file = os.path.join(self.shots, f"{self.name}.png")
+
+        self.taking = os.path.join(self.shots, f".taking-{secrets.token_hex(16)}.png")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, value, traceback):
+        if kind is not None:
+            with contextlib.suppress(OSError):
+                CAPTURE.discard(self.taking)
+
+    def result(self, before, said):
+        """The result: what the tool said, the picture's file and size, and the picture."""
+        try:
+            data = CAPTURE.take(self.taking)
+        except OSError as e:
+            raise Failure(f"{self.tool}: the picture was not written: {e}") from e
+
+        size = png_size(data)
+
+        if size is None:
+            raise Failure(f"{self.tool}: what was taken is no PNG: it begins {data[:16]!r}")
+
+        width, height = size
+        answer = {"file": self.file, "width": width, "height": height, **said}
+
+        if self.name is None:
+            CAPTURE.write_atomically(self.file, data)
+        else:
+            # The picture and what is said beside it are one: two calls that keep a picture
+            # under one name, from this server or another, keep them one after the other.
+            with held(self.lock, self.call, f"Another picture kept as evidence in {self.shots}"):
+                with CAPTURE.directory(self.shots) as parent:
+                    answer["replaced"] = os.path.basename(self.file) in os.listdir(parent)
+                CAPTURE.write_atomically(self.file, data)
+
+                changes = git(self.call.root, "status", "--porcelain")
+
+                evidence = {
+                    "name": self.name,
+                    "caption": self.caption,
+                    "file": self.file,
+                    "takenAt": now_iso(),
+                    "tool": self.tool,
+                    "width": width,
+                    "height": height,
+                    "worktree": self.call.root,
+                    # Each is null where git could not say.
+                    "commit": git(self.call.root, "rev-parse", "HEAD"),
+                    "uncommitted": None if changes is None else bool(changes),
+                }
+
+                described = (json.dumps(evidence, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+                CAPTURE.write_atomically(os.path.join(self.shots, f"{self.name}.json"), described)
+
+            answer["name"] = self.name
+            answer["caption"] = self.caption
+
+        content = before + [
+            {"type": "text", "text": compact(answer)},
+            {"type": "image", "mimeType": "image/png", "data": base64.b64encode(data).decode("ascii")},
+        ]
+
+        return {"content": content, "isError": False}
+
+
+def evidence_in(directory):
+    """The pictures kept as evidence under a sandbox's output directory: what is said beside
+    each, oldest first."""
+    shots = os.path.join(directory, "shots")
+    found = []
+
+    try:
+        with CAPTURE.directory(shots) as parent:
+            for name in sorted(os.listdir(parent)):
+                if not name.endswith(".json"):
+                    continue
+
+                try:
+                    said = json.loads(CAPTURE.read_file(parent, name).decode("utf-8"))
+                    picture = name[:-5] + ".png"
+                    info = os.stat(picture, dir_fd=parent, follow_symlinks=False)
+                except (OSError, ValueError):
+                    continue
+
+                if (stat.S_ISREG(info.st_mode) and isinstance(said, dict)
+                        and said.get("file") == os.path.join(shots, picture)
+                        and isinstance(said.get("takenAt"), str)):
+                    found.append(said)
+    except OSError:
+        return []
+
+    return sorted(found, key=lambda said: said.get("takenAt", ""))
+
+
+def list_vm_sandboxes(call, backend):
+    """List the VM sandboxes of this repository's worktrees when the backend is installed in HOME."""
+    backend_cli = os.path.join(HOME, "lib", "backends", backend, "ui.py")
+    if not os.path.isfile(backend_cli):
+        raise Failure(f"the {backend} backend is not installed ({backend_cli} is missing)")
+    repository = call.server.repository
+    roots = worktrees_of(repository.home)
+    if roots is None:
+        raise Failure(f"git can't list the worktrees of {repository.home}")
+    original = call.root
+    original_ui = call.ui_path
+    listed = []
+    try:
+        for root in sorted(roots):
+            ui = os.path.join(root, "tools", "ui")
+            if not os.access(ui, os.X_OK) or not inside(os.path.realpath(ui), root):
+                continue
+            if not os.path.isfile(os.path.join(root, "ui-sandbox.json")):
+                continue
+            call.root = root
+            call.ui_path = ui
+            status = call.status()
+            if status.get("backend") == backend and call.state_of(status) != "down":
+                listed.append({
+                    "sandbox": status["sandbox"], "root": root, "backend": backend,
+                    "desktop": status.get("state"),
+                    "worktreeExists": True,
+                })
+    finally:
+        call.root = original
+        call.ui_path = original_ui
+    return listed
+
+
+
+def list_sandboxes():
+    """Every sandbox on this machine, from the labels tools/ui gives its containers. This asks
+    Docker, and no worktree's tools/ui: a sandbox may belong to a worktree that is gone."""
+    try:
+        ran = subprocess.run(
+            [
+                "docker", "ps", "--all", "--filter", "label=ui-sandbox.sandbox",
+                "--format", '{{.Label "ui-sandbox.sandbox"}}\t{{.Label "ui-sandbox.root"}}\t{{.Label "ui-sandbox.project"}}\t{{.Label "ui-sandbox.role"}}\t{{.Label "ui-sandbox.service"}}\t{{.State}}\t{{.Image}}',
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Failure(f"docker ps could not be run: {e}") from e
+
+    if ran.returncode != 0:
+        raise Failure(f"docker ps failed: {ran.stderr.strip()}")
+
+    sandboxes = {}
+
+    for line in ran.stdout.splitlines():
+        fields = line.split("\t")
+
+        if len(fields) != 7:
+            continue
+
+        sandbox, root, project, role, service, state, image = fields
+        entry = sandboxes.setdefault(
+            sandbox,
+            {"sandbox": sandbox, "root": root, "project": project or None, "desktop": None, "services": []},
+        )
+        if project and not entry.get("project"):
+            entry["project"] = project
+
+        if role == "desktop":
+            entry["desktop"] = state
+            entry["image"] = image
+        elif role == "service":
+            entry["services"].append({"name": service or None, "state": state, "image": image})
+
+    for entry in sandboxes.values():
+        entry["services"].sort(key=lambda item: item.get("name") or "")
+        entry["worktreeExists"] = bool(entry["root"]) and os.path.isfile(os.path.join(entry["root"], "ui-sandbox.json"))
+
+    return sorted(sandboxes.values(), key=lambda entry: entry["sandbox"])
+
+
+# ---- the command
+
+
+def pictures(arguments):
+    given = arguments[0] if arguments else os.getcwd()
+    absolute = os.path.abspath(given)
+    found = repository_of(absolute)
+
+    if found is None:
+        sys.exit(f"ui-mcp: {given} is not in a git worktree")
+
+    project = find_project_in_worktree(os.path.realpath(absolute), found[0]) or found[0]
+    listed = []
+    out = os.path.join(project, "build", "ui")
+
+    for sandbox in sorted(os.listdir(out)) if os.path.isdir(out) else []:
+        listed += evidence_in(os.path.join(out, sandbox))
+
+    print(json.dumps(sorted(listed, key=lambda said: said.get("takenAt", "")), indent=2, ensure_ascii=False))
+
+
+def _run_open_helper(arguments):
+    """Detached runner for Opening.start: executes `tools/ui up ...`, redacts viewer password
+    fragments before writing the retained broker log, and atomically records the exit code."""
+    if len(arguments) < 4:
+        sys.exit(2)
+    _run_id, ui, log_path, exit_path = arguments[:4]
+    up_args = arguments[4:]
+    pw = re.compile(rb"(#password=)[^\s\"'\\]+")
+
+    with open(log_path, "wb") as log:
+        try:
+            proc = subprocess.Popen(
+                [ui, "up", *up_args],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+        except OSError as exc:
+            log.write(f"{exc}\n".encode("utf-8", "replace"))
+            code = 127
+        else:
+            for line in proc.stdout:
+                log.write(pw.sub(rb"\1<redacted>", line))
+                log.flush()
+            code = proc.wait()
+
+    tmp = exit_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as out:
+        out.write(f"{code}\n")
+    os.replace(tmp, exit_path)
+
+
+def main():
+    arguments = sys.argv[1:]
+
+    if arguments[:1] == ["--open-runner"]:
+        _run_open_helper(arguments[1:])
+        return
+
+    if {"-h", "--help"} & set(arguments):
+        print(__doc__.strip())
+        return
+
+    if arguments[:1] == ["pictures"]:
+        pictures(arguments[1:])
+        return
+
+    default_worktree = None
+    call_seconds = 50
+    trace = None
+
+    while arguments:
+        option = arguments.pop(0)
+
+        if option in ("--worktree", "--call-seconds", "--trace") and arguments:
+            value = arguments.pop(0)
+        else:
+            sys.exit(f"ui-mcp: unknown option {option}: see tools/ui-mcp --help")
+
+        if option == "--worktree":
+            default_worktree = value
+        elif option == "--call-seconds":
+            if not value.isdigit() or not 15 <= int(value) <= 3600:
+                sys.exit("ui-mcp: --call-seconds takes a number of seconds from 15 to 3600")
+
+            call_seconds = int(value)
+        else:
+            trace = open(value, "a", encoding="utf-8")
+
+    server = Server(default_worktree, call_seconds, trace)
+
+    # The client ends the server by closing its input, or with a signal. Either way, what the
+    # calls in flight run is stopped first.
+    signal.signal(signal.SIGTERM, server.end)
+    signal.signal(signal.SIGINT, server.end)
+
+    server.serve()
+
+
+if __name__ == "__main__":
+    main()

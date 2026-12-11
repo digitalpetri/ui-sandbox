@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Runs this checkout's bin/ui: for work on ui-sandbox itself. A project's tools/ui runs a release through mise.
+set -euo pipefail
+unset CDPATH
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+export UI_SANDBOX_CALLER_DIR="$(pwd -P)"
+cd "$root" && exec "$root/bin/ui" "$@"

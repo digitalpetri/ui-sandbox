@@ -1,0 +1,967 @@
+{
+  "observe": {
+    "type": "object",
+    "properties": {
+      "window": {
+        "type": "string",
+        "description": "Report one window only: its ref, name or title."
+      },
+      "root": {
+        "type": "string",
+        "description": "Report only the subtree under one component: its ref or name. A name that several components share reports each of them."
+      },
+      "max_nodes": {
+        "type": "integer",
+        "description": "Stop after this many nodes and mark the result truncated.",
+        "minimum": 1,
+        "maximum": 10000,
+        "default": 400
+      },
+      "max_items": {
+        "type": "integer",
+        "description": "Rows reported per tree, table, list and tab strip.",
+        "minimum": 0,
+        "maximum": 1000,
+        "default": 20
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "description": "Bounds the whole call, the wait for another caller's call to finish included.",
+        "minimum": 100,
+        "maximum": 120000,
+        "default": 15000
+      }
+    },
+    "additionalProperties": false
+  },
+  "locate": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "object",
+        "description": "Describes components. The fields combine with AND; give at least one of name, role, label, text, state, class. Wherever one component is required, the query must match exactly one, or say which with nth.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The name set with Component.setName, matched exactly. Generated names never match."
+          },
+          "role": {
+            "type": "string",
+            "description": "A role as observe reports it, such as button, textfield, tree, table, menuitem."
+          },
+          "label": {
+            "type": "string",
+            "description": "What names the component: its accessible name, the label beside it, or, if it shows no text, its tooltip."
+          },
+          "text": {
+            "type": "string",
+            "description": "The text the component shows."
+          },
+          "state": {
+            "type": "string",
+            "description": "What a plugin says a component shows besides its text, such as a color, as observe reports it under state."
+          },
+          "class": {
+            "type": "string",
+            "description": "The component's class, or one it extends: in full, as describe gives it, or its simple name."
+          },
+          "window": {
+            "type": "string",
+            "description": "Search one window only: its ref, name or title. A window that isn't showing matches nothing."
+          },
+          "within": {
+            "type": "string",
+            "description": "Search the descendants of one component only: its ref or name. A component that isn't showing matches nothing."
+          },
+          "match": {
+            "type": "string",
+            "description": "How label, text, state and a window title compare. contains is a case-insensitive substring.",
+            "enum": [
+              "exact",
+              "contains"
+            ],
+            "default": "exact"
+          },
+          "nth": {
+            "type": "integer",
+            "description": "Which match is meant, from 0, in the order locate lists them. Without it the query must match exactly one component wherever one is required.",
+            "minimum": 0,
+            "maximum": 2147483647
+          }
+        },
+        "additionalProperties": false
+      },
+      "limit": {
+        "type": "integer",
+        "description": "The most matches to return.",
+        "minimum": 1,
+        "maximum": 500,
+        "default": 20
+      },
+      "until": {
+        "type": "string",
+        "description": "Wait, within timeout_ms, until what the query matches is so: present, at least one match; absent, none; enabled, at least one and every one enabled; text, exactly one, showing the text given in text; count, as many as count says. Without it locate answers at once. To wait for a state, give it in the query and wait until present.",
+        "enum": [
+          "present",
+          "absent",
+          "enabled",
+          "text",
+          "count"
+        ]
+      },
+      "text": {
+        "type": "string",
+        "description": "With until text: the text the one match is to show."
+      },
+      "count": {
+        "type": "integer",
+        "description": "With until count: how many components are to match.",
+        "minimum": 0,
+        "maximum": 10000
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "description": "Bounds the whole call, the wait for another caller's call to finish included.",
+        "minimum": 100,
+        "maximum": 120000,
+        "default": 15000
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  },
+  "describe": {
+    "type": "object",
+    "properties": {
+      "ref": {
+        "type": "string",
+        "description": "The target, by ref. Give ref or query, not both."
+      },
+      "query": {
+        "type": "object",
+        "description": "Describes components. The fields combine with AND; give at least one of name, role, label, text, state, class. Wherever one component is required, the query must match exactly one, or say which with nth.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The name set with Component.setName, matched exactly. Generated names never match."
+          },
+          "role": {
+            "type": "string",
+            "description": "A role as observe reports it, such as button, textfield, tree, table, menuitem."
+          },
+          "label": {
+            "type": "string",
+            "description": "What names the component: its accessible name, the label beside it, or, if it shows no text, its tooltip."
+          },
+          "text": {
+            "type": "string",
+            "description": "The text the component shows."
+          },
+          "state": {
+            "type": "string",
+            "description": "What a plugin says a component shows besides its text, such as a color, as observe reports it under state."
+          },
+          "class": {
+            "type": "string",
+            "description": "The component's class, or one it extends: in full, as describe gives it, or its simple name."
+          },
+          "window": {
+            "type": "string",
+            "description": "Search one window only: its ref, name or title. A window that isn't showing matches nothing."
+          },
+          "within": {
+            "type": "string",
+            "description": "Search the descendants of one component only: its ref or name. A component that isn't showing matches nothing."
+          },
+          "match": {
+            "type": "string",
+            "description": "How label, text, state and a window title compare. contains is a case-insensitive substring.",
+            "enum": [
+              "exact",
+              "contains"
+            ],
+            "default": "exact"
+          },
+          "nth": {
+            "type": "integer",
+            "description": "Which match is meant, from 0, in the order locate lists them. Without it the query must match exactly one component wherever one is required.",
+            "minimum": 0,
+            "maximum": 2147483647
+          }
+        },
+        "additionalProperties": false
+      },
+      "beside": {
+        "type": "boolean",
+        "description": "Also say what stands beside the component: under beside, the components just before it and just after it on its line, on the side read first, and just under it in its column, among those that share its container and within reach of the eye; where what stands there can't be read, unread says what and why. The value a caption stands beside, or over, is found so.",
+        "default": false
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "description": "Bounds the whole call, the wait for another caller's call to finish included.",
+        "minimum": 100,
+        "maximum": 120000,
+        "default": 15000
+      }
+    },
+    "additionalProperties": false
+  },
+  "perform": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "description": "What to do.",
+        "enum": [
+          "click",
+          "double_click",
+          "type",
+          "press_key",
+          "select",
+          "hover",
+          "scroll",
+          "drag",
+          "close"
+        ]
+      },
+      "ref": {
+        "type": "string",
+        "description": "The target, by ref. Give ref or query, not both, or neither for a key press on the focused component."
+      },
+      "query": {
+        "type": "object",
+        "description": "Describes components. The fields combine with AND; give at least one of name, role, label, text, state, class. Wherever one component is required, the query must match exactly one, or say which with nth.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The name set with Component.setName, matched exactly. Generated names never match."
+          },
+          "role": {
+            "type": "string",
+            "description": "A role as observe reports it, such as button, textfield, tree, table, menuitem."
+          },
+          "label": {
+            "type": "string",
+            "description": "What names the component: its accessible name, the label beside it, or, if it shows no text, its tooltip."
+          },
+          "text": {
+            "type": "string",
+            "description": "The text the component shows."
+          },
+          "state": {
+            "type": "string",
+            "description": "What a plugin says a component shows besides its text, such as a color, as observe reports it under state."
+          },
+          "class": {
+            "type": "string",
+            "description": "The component's class, or one it extends: in full, as describe gives it, or its simple name."
+          },
+          "window": {
+            "type": "string",
+            "description": "Search one window only: its ref, name or title. A window that isn't showing matches nothing."
+          },
+          "within": {
+            "type": "string",
+            "description": "Search the descendants of one component only: its ref or name. A component that isn't showing matches nothing."
+          },
+          "match": {
+            "type": "string",
+            "description": "How label, text, state and a window title compare. contains is a case-insensitive substring.",
+            "enum": [
+              "exact",
+              "contains"
+            ],
+            "default": "exact"
+          },
+          "nth": {
+            "type": "integer",
+            "description": "Which match is meant, from 0, in the order locate lists them. Without it the query must match exactly one component wherever one is required.",
+            "minimum": 0,
+            "maximum": 2147483647
+          }
+        },
+        "additionalProperties": false
+      },
+      "matches": {
+        "type": "integer",
+        "description": "With query: how many components the query is to match, whichever of them nth means. Checked in the turn that acts: with another number, nothing is done and the call fails as ambiguous.",
+        "minimum": 1,
+        "maximum": 10000
+      },
+      "itemCount": {
+        "type": "integer",
+        "description": "How many rows the target table is to have, or items the list, combo box or tabbed pane, or columns the table header. Checked in the turn that acts: with another number, nothing is done and the call fails as ambiguous.",
+        "minimum": 0,
+        "maximum": 2147483647
+      },
+      "columnCount": {
+        "type": "integer",
+        "description": "How many columns the target table is to have, for a column given by its position. Checked in the turn that acts: with another number, nothing is done and the call fails as ambiguous.",
+        "minimum": 0,
+        "maximum": 2147483647
+      },
+      "text": {
+        "type": "string",
+        "description": "For type: the text.",
+        "maxLength": 100000
+      },
+      "key": {
+        "type": "string",
+        "description": "For press_key: a key with optional modifiers, such as ENTER, F2, DOWN, ctrl+S, meta+shift+P."
+      },
+      "path": {
+        "type": "array",
+        "description": "An item in a tree, or in a menu bar, menu or popup menu: the texts from the top visible level down, such as [\"File\", \"Save All\"].",
+        "items": {
+          "type": "string"
+        },
+        "minItems": 1
+      },
+      "row": {
+        "description": "An item in a table: the row, by its position or by its content. A position shifts when a row is added above it; content does not.",
+        "anyOf": [
+          {
+            "type": "integer",
+            "description": "The row's position in view order, from 0.",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          {
+            "type": "object",
+            "description": "The row in which a key column shows a text.",
+            "properties": {
+              "column": {
+                "type": [
+                  "integer",
+                  "string"
+                ],
+                "description": "The key column, by view index or by header text.",
+                "minimum": 0,
+                "maximum": 2147483647,
+                "default": 0
+              },
+              "text": {
+                "type": "string",
+                "description": "The text that column's cell shows in the wanted row."
+              },
+              "match": {
+                "type": "string",
+                "description": "How the text compares. contains is a case-insensitive substring.",
+                "enum": [
+                  "exact",
+                  "contains"
+                ],
+                "default": "exact"
+              },
+              "nth": {
+                "type": "integer",
+                "description": "Which matching row is meant, from 0, when several rows show the text. Without it exactly one row must match.",
+                "minimum": 0,
+                "maximum": 2147483647
+              }
+            },
+            "required": [
+              "text"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "column": {
+        "type": [
+          "integer",
+          "string"
+        ],
+        "description": "With row: the cell to act on within the row, by view index or by header text.",
+        "minimum": 0,
+        "maximum": 2147483647,
+        "default": 0
+      },
+      "item": {
+        "type": "string",
+        "description": "An item in a list, combo box or tabbed pane by its text, a table header's column by what its header shows, or the one table cell showing this text."
+      },
+      "index": {
+        "type": "integer",
+        "description": "An item in a list, combo box or tabbed pane, or a table header's column, by position, from 0.",
+        "minimum": 0,
+        "maximum": 2147483647
+      },
+      "at": {
+        "type": "array",
+        "description": "For click, double_click, hover and drag: a point within the target, [x, y] from its top-left corner, instead of its middle. For components the agent can't see into; take the point from a screenshot of the target.",
+        "items": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "minItems": 2,
+        "maxItems": 2
+      },
+      "button": {
+        "type": "string",
+        "description": "For click and double_click: the mouse button.",
+        "enum": [
+          "left",
+          "middle",
+          "right"
+        ],
+        "default": "left"
+      },
+      "append": {
+        "type": "boolean",
+        "description": "For type: insert at the caret instead of replacing the content.",
+        "default": false
+      },
+      "direction": {
+        "type": "string",
+        "description": "For scroll: which way.",
+        "enum": [
+          "up",
+          "down",
+          "left",
+          "right"
+        ]
+      },
+      "amount": {
+        "type": "integer",
+        "description": "For scroll: how many notches of the wheel.",
+        "minimum": 1,
+        "maximum": 100,
+        "default": 3
+      },
+      "to": {
+        "type": "object",
+        "description": "For drag: where to drop. A target given by ref or query, and in it an item, by path, row, column, item or index, or a point, by at. With neither, its middle.",
+        "properties": {
+          "ref": {
+            "type": "string",
+            "description": "The component to drop on, by ref."
+          },
+          "query": {
+            "type": "object",
+            "description": "Describes components. The fields combine with AND; give at least one of name, role, label, text, state, class. Wherever one component is required, the query must match exactly one, or say which with nth.",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "The name set with Component.setName, matched exactly. Generated names never match."
+              },
+              "role": {
+                "type": "string",
+                "description": "A role as observe reports it, such as button, textfield, tree, table, menuitem."
+              },
+              "label": {
+                "type": "string",
+                "description": "What names the component: its accessible name, the label beside it, or, if it shows no text, its tooltip."
+              },
+              "text": {
+                "type": "string",
+                "description": "The text the component shows."
+              },
+              "state": {
+                "type": "string",
+                "description": "What a plugin says a component shows besides its text, such as a color, as observe reports it under state."
+              },
+              "class": {
+                "type": "string",
+                "description": "The component's class, or one it extends: in full, as describe gives it, or its simple name."
+              },
+              "window": {
+                "type": "string",
+                "description": "Search one window only: its ref, name or title. A window that isn't showing matches nothing."
+              },
+              "within": {
+                "type": "string",
+                "description": "Search the descendants of one component only: its ref or name. A component that isn't showing matches nothing."
+              },
+              "match": {
+                "type": "string",
+                "description": "How label, text, state and a window title compare. contains is a case-insensitive substring.",
+                "enum": [
+                  "exact",
+                  "contains"
+                ],
+                "default": "exact"
+              },
+              "nth": {
+                "type": "integer",
+                "description": "Which match is meant, from 0, in the order locate lists them. Without it the query must match exactly one component wherever one is required.",
+                "minimum": 0,
+                "maximum": 2147483647
+              }
+            },
+            "additionalProperties": false
+          },
+          "matches": {
+            "type": "integer",
+            "description": "With query: how many components that query is to match.",
+            "minimum": 1,
+            "maximum": 10000
+          },
+          "itemCount": {
+            "type": "integer",
+            "description": "How many rows or items the component to drop on is to have.",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "columnCount": {
+            "type": "integer",
+            "description": "How many columns the table to drop on is to have.",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "path": {
+            "type": "array",
+            "description": "A tree node to drop on: the texts from the top visible level down.",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1
+          },
+          "row": {
+            "description": "A table row to drop on, by its position or by its content.",
+            "anyOf": [
+              {
+                "type": "integer",
+                "description": "The row's position in view order, from 0.",
+                "minimum": 0,
+                "maximum": 2147483647
+              },
+              {
+                "type": "object",
+                "description": "The row in which a key column shows a text.",
+                "properties": {
+                  "column": {
+                    "type": [
+                      "integer",
+                      "string"
+                    ],
+                    "description": "The key column, by view index or by header text.",
+                    "minimum": 0,
+                    "maximum": 2147483647,
+                    "default": 0
+                  },
+                  "text": {
+                    "type": "string",
+                    "description": "The text that column's cell shows in the wanted row."
+                  },
+                  "match": {
+                    "type": "string",
+                    "description": "How the text compares. contains is a case-insensitive substring.",
+                    "enum": [
+                      "exact",
+                      "contains"
+                    ],
+                    "default": "exact"
+                  },
+                  "nth": {
+                    "type": "integer",
+                    "description": "Which matching row is meant, from 0, when several rows show the text. Without it exactly one row must match.",
+                    "minimum": 0,
+                    "maximum": 2147483647
+                  }
+                },
+                "required": [
+                  "text"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "column": {
+            "type": [
+              "integer",
+              "string"
+            ],
+            "description": "With row: the cell to drop on.",
+            "minimum": 0,
+            "maximum": 2147483647,
+            "default": 0
+          },
+          "item": {
+            "type": "string",
+            "description": "An item to drop on, in a list, combo box or tabbed pane, or a table header's column, by its text."
+          },
+          "index": {
+            "type": "integer",
+            "description": "An item to drop on, by position, from 0.",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "at": {
+            "type": "array",
+            "description": "A point within the component to drop on, [x, y] from its top-left corner: for a component the agent can't see into.",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "size": {
+            "type": "array",
+            "description": "The size the component to drop on is to have, [width, height]. With it the drop is held to that component itself: another size, something inside it under the point, or another window over the point, and nothing is done.",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "seen": {
+            "type": "object",
+            "description": "What the caller saw of the component to drop on: a region of it and the hash of that region's picture, as screenshot gives both. The region is painted again in the turn that acts, and with another hash nothing is done.",
+            "properties": {
+              "region": {
+                "type": "array",
+                "description": "[x, y, width, height] from the component's top-left corner: at most 65536 pixels.",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 2147483647
+                },
+                "minItems": 4,
+                "maxItems": 4
+              },
+              "hash": {
+                "type": "string",
+                "description": "The picture's hash: 64 lower-case hexadecimal digits."
+              },
+              "atRelease": {
+                "type": "string",
+                "description": "The hash of the same region as it shows with the drag held over it, where the caller kept that too: the last look, just before the button is let go, is held to it. Without it the last look is held to hash."
+              }
+            },
+            "required": [
+              "region",
+              "hash"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "carriedBy": {
+        "type": "string",
+        "description": "For drag: what carried this drag when it was made before, where the caller kept that. Only with it is a real drag that drag and drop does not take up sent once more. Leave it out for a drag that is made for the first time.",
+        "enum": [
+          "drag_and_drop"
+        ]
+      },
+      "method": {
+        "type": "string",
+        "description": "How to act. auto acts through the component where that is faithful, otherwise through java.awt.Robot, which is refused with robot_unavailable unless the display is the application's own. events dispatches synthesized AWT events and is never chosen automatically.",
+        "enum": [
+          "auto",
+          "component",
+          "events",
+          "robot"
+        ],
+        "default": "auto"
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "description": "Bounds the whole call: the wait for its turn, for a tree node that is still loading, for the event thread, and for the action to return.",
+        "minimum": 100,
+        "maximum": 120000,
+        "default": 5000
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "additionalProperties": false
+  },
+  "settle": {
+    "type": "object",
+    "properties": {
+      "timeout_ms": {
+        "type": "integer",
+        "description": "Give up after this long. It must be at least quiet_ms plus 100.",
+        "minimum": 100,
+        "maximum": 120000,
+        "default": 5000
+      },
+      "quiet_ms": {
+        "type": "integer",
+        "description": "The pause between the two reads that must agree.",
+        "minimum": 10,
+        "maximum": 5000,
+        "default": 150
+      }
+    },
+    "additionalProperties": false
+  },
+  "read": {
+    "type": "object",
+    "properties": {
+      "ref": {
+        "type": "string",
+        "description": "The target, by ref. Give ref or query, not both."
+      },
+      "query": {
+        "type": "object",
+        "description": "Describes components. The fields combine with AND; give at least one of name, role, label, text, state, class. Wherever one component is required, the query must match exactly one, or say which with nth.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The name set with Component.setName, matched exactly. Generated names never match."
+          },
+          "role": {
+            "type": "string",
+            "description": "A role as observe reports it, such as button, textfield, tree, table, menuitem."
+          },
+          "label": {
+            "type": "string",
+            "description": "What names the component: its accessible name, the label beside it, or, if it shows no text, its tooltip."
+          },
+          "text": {
+            "type": "string",
+            "description": "The text the component shows."
+          },
+          "state": {
+            "type": "string",
+            "description": "What a plugin says a component shows besides its text, such as a color, as observe reports it under state."
+          },
+          "class": {
+            "type": "string",
+            "description": "The component's class, or one it extends: in full, as describe gives it, or its simple name."
+          },
+          "window": {
+            "type": "string",
+            "description": "Search one window only: its ref, name or title. A window that isn't showing matches nothing."
+          },
+          "within": {
+            "type": "string",
+            "description": "Search the descendants of one component only: its ref or name. A component that isn't showing matches nothing."
+          },
+          "match": {
+            "type": "string",
+            "description": "How label, text, state and a window title compare. contains is a case-insensitive substring.",
+            "enum": [
+              "exact",
+              "contains"
+            ],
+            "default": "exact"
+          },
+          "nth": {
+            "type": "integer",
+            "description": "Which match is meant, from 0, in the order locate lists them. Without it the query must match exactly one component wherever one is required.",
+            "minimum": 0,
+            "maximum": 2147483647
+          }
+        },
+        "additionalProperties": false
+      },
+      "path": {
+        "type": "array",
+        "description": "In a tree: read this node and list its children, instead of the selection. In a menu bar, menu or popup menu: list the items of this submenu.",
+        "items": {
+          "type": "string"
+        },
+        "minItems": 1
+      },
+      "row": {
+        "description": "In a table: read one cell instead of a page of rows. The row, by its position or by its content.",
+        "anyOf": [
+          {
+            "type": "integer",
+            "description": "The row's position in view order, from 0.",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          {
+            "type": "object",
+            "description": "The row in which a key column shows a text.",
+            "properties": {
+              "column": {
+                "type": [
+                  "integer",
+                  "string"
+                ],
+                "description": "The key column, by view index or by header text.",
+                "minimum": 0,
+                "maximum": 2147483647,
+                "default": 0
+              },
+              "text": {
+                "type": "string",
+                "description": "The text that column's cell shows in the wanted row."
+              },
+              "match": {
+                "type": "string",
+                "description": "How the text compares. contains is a case-insensitive substring.",
+                "enum": [
+                  "exact",
+                  "contains"
+                ],
+                "default": "exact"
+              },
+              "nth": {
+                "type": "integer",
+                "description": "Which matching row is meant, from 0, when several rows show the text. Without it exactly one row must match.",
+                "minimum": 0,
+                "maximum": 2147483647
+              }
+            },
+            "required": [
+              "text"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "column": {
+        "type": [
+          "integer",
+          "string"
+        ],
+        "description": "With row: the cell to read within the row, by view index or by header text.",
+        "minimum": 0,
+        "maximum": 2147483647,
+        "default": 0
+      },
+      "item": {
+        "type": "string",
+        "description": "In a list, combo box, tabbed pane or table header: read the item with this text. In a table: the cell showing it."
+      },
+      "index": {
+        "type": "integer",
+        "description": "In a list, combo box, tabbed pane or table header: read the item at this position.",
+        "minimum": 0,
+        "maximum": 2147483647
+      },
+      "offset": {
+        "type": "integer",
+        "description": "Skip this many rows or items. For a text component: read from this character on.",
+        "minimum": 0,
+        "maximum": 2147483647,
+        "default": 0
+      },
+      "limit": {
+        "type": "integer",
+        "description": "The most rows, items or tree children to return. Not for a text, whose page is 100,000 characters.",
+        "minimum": 1,
+        "maximum": 1000,
+        "default": 50
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "description": "Bounds the whole call, the wait for another caller's call to finish included.",
+        "minimum": 100,
+        "maximum": 120000,
+        "default": 15000
+      }
+    },
+    "additionalProperties": false
+  },
+  "screenshot": {
+    "type": "object",
+    "properties": {
+      "ref": {
+        "type": "string",
+        "description": "Capture this component, usually a window. Give neither ref nor query for the whole display."
+      },
+      "query": {
+        "type": "object",
+        "description": "Describes components. The fields combine with AND; give at least one of name, role, label, text, state, class. Wherever one component is required, the query must match exactly one, or say which with nth.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The name set with Component.setName, matched exactly. Generated names never match."
+          },
+          "role": {
+            "type": "string",
+            "description": "A role as observe reports it, such as button, textfield, tree, table, menuitem."
+          },
+          "label": {
+            "type": "string",
+            "description": "What names the component: its accessible name, the label beside it, or, if it shows no text, its tooltip."
+          },
+          "text": {
+            "type": "string",
+            "description": "The text the component shows."
+          },
+          "state": {
+            "type": "string",
+            "description": "What a plugin says a component shows besides its text, such as a color, as observe reports it under state."
+          },
+          "class": {
+            "type": "string",
+            "description": "The component's class, or one it extends: in full, as describe gives it, or its simple name."
+          },
+          "window": {
+            "type": "string",
+            "description": "Search one window only: its ref, name or title. A window that isn't showing matches nothing."
+          },
+          "within": {
+            "type": "string",
+            "description": "Search the descendants of one component only: its ref or name. A component that isn't showing matches nothing."
+          },
+          "match": {
+            "type": "string",
+            "description": "How label, text, state and a window title compare. contains is a case-insensitive substring.",
+            "enum": [
+              "exact",
+              "contains"
+            ],
+            "default": "exact"
+          },
+          "nth": {
+            "type": "integer",
+            "description": "Which match is meant, from 0, in the order locate lists them. Without it the query must match exactly one component wherever one is required.",
+            "minimum": 0,
+            "maximum": 2147483647
+          }
+        },
+        "additionalProperties": false
+      },
+      "matches": {
+        "type": "integer",
+        "description": "With query: how many components the query is to match. With another number no picture is taken and the call fails as ambiguous.",
+        "minimum": 1,
+        "maximum": 10000
+      },
+      "scale": {
+        "type": "number",
+        "description": "Shrink the image by this factor.",
+        "minimum": 0.05,
+        "maximum": 1.0,
+        "default": 1.0
+      },
+      "region": {
+        "type": "array",
+        "description": "With a ref or a query: a part of the component, [x, y, width, height] from its top-left corner, painted by the component itself at scale 1. What lies over the component is not in the picture.",
+        "items": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "minItems": 4,
+        "maxItems": 4
+      },
+      "method": {
+        "type": "string",
+        "description": "auto lets a component paint itself and captures the whole display with Robot. robot captures a component's screen area as a user sees it. Robot is refused with robot_unavailable unless the display is the application's own.",
+        "enum": [
+          "auto",
+          "component",
+          "robot"
+        ],
+        "default": "auto"
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "description": "Bounds the whole call, the wait for another caller's call to finish included.",
+        "minimum": 100,
+        "maximum": 120000,
+        "default": 15000
+      }
+    },
+    "additionalProperties": false
+  }
+}

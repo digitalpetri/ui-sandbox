@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Usage: app-run <name> <command...>
+# Runs one application for app-start and stays as its parent until it ends. That gives the
+# application's output and its exit status an owner, whatever started it and however long ago.
+set -uo pipefail
+
+source /usr/local/lib/desktop/common.sh
+
+name="$1"
+shift
+
+state="$apps_state/$name"
+log="$out_dir/logs/$name.log"
+
+# app-start gave this script no stream. What goes wrong in here, tee finding the out
+# directory full for one, is said on the container's output.
+exec 2> >(to_container_output "app:$name")
+
+# Whoever waits for the exit status needs to know whether anyone is left to write it.
+echo "$$" > "$state/runner"
+
+# Where the application's output goes: a pipe with a name, which tee reads, appends to the
+# application's log and passes on to the container's output. With -p, tee keeps writing the
+# log even if the way on breaks.
+#
+# The pipe has a name so that a process that was not given the application's output can
+# still write there. A launcher that starts the real application with pipes of its own and
+# then exits takes the output with it: the application's log ends with the launcher's last
+# line. The application is told the name in DESKTOP_APP_OUTPUT, and whatever it starts can
+# append to it.
+#
+# The readers are started here, before the application, so that they are children of this
+# script. Started with the application they would be children of the application, and one
+# that waits for all of its children would never exit.
+output="$state/output"
+
+rm -f "$output"
+mkfifo "$output"
+
+tee -p -a "$log" < "$output" | to_container_output "app:$name" &
+
+# Held open until the application has ended. Without it the pipe would have no writer in the
+# moment between a launcher's exit and its application's first line, and the readers would
+# take that for the end.
+exec {held}> "$output"
+
+# - One pipe takes stdout and stderr, so their lines keep the order they were written in.
+# - setsid gives the application its own process group. app-stop signals the group, which
+#   reaches the application's children and leaves this process to note how it ended.
+# - bash starts a background command with SIGINT and SIGQUIT ignored, and a program keeps
+#   what it inherits: a JVM would then never run its shutdown hooks on SIGINT. env puts both
+#   back to their defaults.
+DESKTOP_APP_OUTPUT="$output" setsid env --default-signal=INT,QUIT "$@" < /dev/null >&"$held" 2>&1 {held}>&- &
+
+pid=$!
+
+echo "$pid" > "$state/pid.new"
+mv "$state/pid.new" "$state/pid"
+
+# bash would add a line of its own about an application that was killed.
+wait "$pid" 2> /dev/null
+exit_code=$?
+
+# The command may have left processes behind in its group: a launcher that starts the real
+# application and exits is the usual case. The application has ended when they have.
+while exists "-$pid"; do
+  sleep 0.5
+done
+
+# The application's own processes are gone, and with this the pipe closes once the last
+# writer has. A process that left the group and still writes keeps it open for itself.
+exec {held}>&-
+
+# If this application was slow to end, a later app-start may hold the name by now.
+[[ $(cat "$state/pid" 2> /dev/null) == "$pid" ]] || exit 0
+
+echo "$exit_code" > "$state/exit-code.new"
+mv "$state/exit-code.new" "$state/exit-code"

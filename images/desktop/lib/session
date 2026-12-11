@@ -1,0 +1,356 @@
+#!/usr/bin/env bash
+# The image's entrypoint, under tini: starts the session's services, runs the start hooks, and
+# then watches.
+#
+# The container lives as long as the session does. Every service is a child of this process.
+# It looks at each of them five times a second. When the bus, the display, the window manager
+# or the control server has exited, it stops the rest and exits non-zero, and the container
+# goes with it. VNC and noVNC are for watching only: when one of them exits it says so and
+# goes on. Each service's output goes to the container's output with the service's name in
+# front.
+set -euo pipefail
+
+source /usr/local/lib/desktop/common.sh
+
+declare -A services=() # pid -> name, for the services that are running
+declare -A watching=() # the pids among them that are only for watching the desktop
+declare -a started=()  # their pids, in the order they started
+hooks_pid=""
+stop_requested=false
+
+say() {
+  echo "[session] $*"
+}
+
+# Starts a service in the background.
+start_service() {
+  local name="$1"
+  shift
+
+  # The service gets its output labelled, and not the pipe that pause reads.
+  "$@" > >(prefix_lines "$name") 2>&1 {idle}>&- &
+
+  services[$!]="$name"
+  started+=("$!")
+
+  say "started $name (pid $!)"
+}
+
+# Starts a service that is only for watching the desktop. The session goes on without it.
+start_watcher() {
+  start_service "$@"
+
+  watching[${started[-1]}]=true
+}
+
+# Waits a fraction of a second without starting a process: it reads a pipe that nothing
+# writes to. The session pauses often, and under emulation a process is not cheap.
+pause() {
+  read -r -t "$1" -u "$idle" _ || true
+}
+
+# Prints the pids of the applications that app-start began and that are still running.
+running_apps() {
+  local state
+
+  for state in "$apps_state"/*/; do
+    state="${state%/}"
+
+    ! app_running "${state##*/}" || app_pid "${state##*/}"
+  done
+}
+
+# Succeeds while any of the applications with the given pids is still running.
+any_alive() {
+  local pid
+
+  for pid in "$@"; do
+    ! app_alive "$pid" || return 0
+  done
+
+  return 1
+}
+
+# Stops everything the session owns, the gentlest first.
+#
+# It has to be quick. `docker stop` kills the container when its grace period ends, and the
+# Docker this was built on (29.9.3) was measured to allow three seconds, not the ten of older
+# versions. The video comes first because it is what a caller keeps.
+stop_session() {
+  local pid i tries
+  local -a apps=()
+
+  trap '' TERM INT
+
+  finish_video 2 || true
+
+  # Applications go before the display, so they can end the way they would on a real desktop.
+  # They share one second. One that takes longer goes when the container does.
+  read -r -d '' -a apps < <(running_apps) || true
+
+  for pid in "${apps[@]}"; do
+    signal_app TERM "$pid"
+  done
+
+  wait_while 1 any_alive "${apps[@]}" || true
+
+  [[ -z $hooks_pid ]] || kill "$hooks_pid" 2> /dev/null || true
+
+  say "stopping the services"
+
+  # Services stop one at a time, the last started first: what draws on the display goes
+  # before the display, and the bus goes last. Each gets a second.
+  for ((i = ${#started[@]} - 1; i >= 0; i--)); do
+    pid="${started[i]}"
+
+    kill "$pid" 2> /dev/null || continue
+
+    for ((tries = 0; tries < 20; tries++)); do
+      exists "$pid" || continue 2
+      pause 0.05
+    done
+
+    kill -KILL "$pid" 2> /dev/null || true
+  done
+}
+
+# Ends the session because it can't go on.
+give_up() {
+  say "$*"
+  stop_session
+  exit 1
+}
+
+# Ends the session if a stop was asked for or a service has exited. This is the whole of the
+# supervision: it is called while the session starts and then five times a second.
+#
+# It asks about each service by pid and never blocks in `wait -n`: a stop that arrived just
+# before a blocking wait would go unseen until some service exited.
+check_session() {
+  local pid status
+  local lost=false
+
+  if [[ $stop_requested == true ]]; then
+    say "stopping on request"
+    stop_session
+    exit 0
+  fi
+
+  # In the order they started. When the display goes its clients go with it, and the one
+  # that went first is the one to name first.
+  for pid in "${started[@]}"; do
+    [[ -n ${services[$pid]:-} ]] || continue
+    ! exists "$pid" || continue
+
+    # bash would add a line of its own about a service that was killed.
+    status=0
+    wait "$pid" 2> /dev/null || status=$?
+
+    if [[ -n ${watching[$pid]:-} ]]; then
+      say "${services[$pid]} exited with status $status: the desktop can't be watched through it now, and the session goes on"
+    else
+      say "${services[$pid]} exited with status $status"
+      lost=true
+    fi
+
+    unset "services[$pid]"
+  done
+
+  [[ $lost == false ]] || give_up "the session can't go on without every one of its services"
+}
+
+# Notes the end of the start hooks. A hook that failed ends the session.
+check_hooks() {
+  local status=0
+
+  [[ -n $hooks_pid ]] || return 0
+  ! exists "$hooks_pid" || return 0
+
+  wait "$hooks_pid" || status=$?
+  hooks_pid=""
+
+  ((status == 0)) || give_up "a start hook failed"
+
+  say "the start hooks are done"
+}
+
+# Waits until a command succeeds, which is how a service shows that it is ready.
+wait_for() {
+  local what="$1"
+  shift
+
+  local deadline=$((SECONDS + 60))
+
+  # Each try is bounded, so a service that hangs is a service that did not answer.
+  until timeout 2 "$@" > /dev/null 2>&1; do
+    check_session
+
+    ((SECONDS < deadline)) || give_up "$what did not answer within 60 s"
+    sleep 0.1
+  done
+}
+
+# Checks the caller's settings before anything starts, so a mistake is the first thing in the
+# log and not a service failing for a reason of its own.
+check_settings() {
+  local variable problem
+
+  for variable in SCREEN_WIDTH SCREEN_HEIGHT SCREEN_DEPTH VIDEO_FPS VIDEO_MAX_SECONDS; do
+    if problem="$(setting_problem "$variable")"; then
+      give_up "$problem"
+    fi
+  done
+
+  case "$DESKTOP_VNC" in
+    off | view | control) ;;
+    *) give_up "DESKTOP_VNC must be off, view or control, not '$DESKTOP_VNC'" ;;
+  esac
+
+  case "$DESKTOP_CONTROL" in
+    off | on) ;;
+    *) give_up "DESKTOP_CONTROL must be off or on, not '$DESKTOP_CONTROL'" ;;
+  esac
+
+  [[ $out_dir == /* ]] || give_up "DESKTOP_OUT_DIR must be an absolute path, not '$out_dir'"
+}
+
+# VNC and noVNC, when the caller asked for them and gave a password.
+start_vnc() {
+  local password_file="$state_dir/vnc-password"
+  local input=()
+
+  [[ $DESKTOP_VNC != off ]] || return 0
+
+  if [[ -z ${VNC_PASSWORD:-} ]]; then
+    say "DESKTOP_VNC is '$DESKTOP_VNC' but VNC_PASSWORD is not set: starting neither VNC nor noVNC"
+    return 0
+  fi
+
+  if ((${#VNC_PASSWORD} > 8)); then
+    say "VNC uses only the first 8 characters of a password"
+  fi
+
+  # The file `x11vnc -storepasswd` would write, made here, because that command takes the
+  # password as an argument, where every process in the container can read it. The file is
+  # the password's first eight bytes, filled up with zeros, under single DES with a key
+  # that every VNC program carries. printf is the shell's own: it starts no process.
+  printf '%s\0\0\0\0\0\0\0\0' "$VNC_PASSWORD" | head --bytes=8 \
+    | openssl enc -des-ecb -provider legacy -provider default -nopad -K e84ad660c4721ae0 \
+      > "$password_file" 2> /dev/null \
+    || give_up "could not store the VNC password"
+
+  # A viewer's stray click changes what whoever drives the desktop finds there, so input is
+  # off unless asked for.
+  if [[ $DESKTOP_VNC == view ]]; then
+    input=(-viewonly)
+  fi
+
+  start_watcher vnc x11vnc -display "$DISPLAY" -rfbport 5900 -rfbauth "$password_file" \
+    -forever -shared -norc -quiet "${input[@]}"
+
+  start_watcher novnc websockify --web /usr/share/novnc 6080 127.0.0.1:5900
+}
+
+# The control server: how a caller sees the display and drives it. A caller depends on it,
+# so it is a service like the display: if it exits, the session ends.
+start_control() {
+  [[ $DESKTOP_CONTROL == on ]] || return 0
+
+  if ! control_wanted; then
+    say "DESKTOP_CONTROL is 'on' but DESKTOP_CONTROL_TOKEN is not set, or is not visible ASCII" \
+      "without a space: not starting the control server"
+    return 0
+  fi
+
+  start_service control /usr/local/lib/desktop/control-server
+
+  wait_for "the control server" bash -c "exec 3<> /dev/tcp/127.0.0.1/$control_port"
+}
+
+# Runs each executable in /etc/desktop/start.d once, in name order. This is where a layer on
+# top of the base starts its application.
+run_start_hooks() {
+  local LC_COLLATE=C
+  local hook status
+
+  for hook in /etc/desktop/start.d/*; do
+    [[ -f $hook ]] || continue
+
+    # The mode is read, not `-x` asked: on a directory mounted from a macOS host `-x` is true
+    # of every file, whatever its mode. And it is the file's mode, not that of a link to it.
+    if [[ $(stat --dereference --format %A "$hook") != *x* ]]; then
+      say "skipped $hook: not executable"
+      continue
+    fi
+
+    say "running $hook"
+
+    status=0
+    "$hook" < /dev/null > >(prefix_lines "start.d/${hook##*/}") 2>&1 {idle}>&- || status=$?
+
+    if ((status != 0)); then
+      say "$hook failed with status $status"
+      return 1
+    fi
+  done
+}
+
+if (($# > 0)); then
+  echo "desktop: the entrypoint takes no command. Put what should start in /etc/desktop/start.d/," \
+    "or run it with 'docker exec' and app-start." >&2
+  exit 64
+fi
+
+trap 'stop_requested=true' TERM INT
+
+# A restarted container keeps its filesystem. A stale display lock or bus socket stops Xvfb
+# and D-Bus from starting, and stale state would describe processes that are gone.
+display_number="${DISPLAY#:}"
+
+rm -f "/tmp/.X${display_number}-lock" "/tmp/.X11-unix/X${display_number}"
+find "$XDG_RUNTIME_DIR" -mindepth 1 -delete
+mkdir -p "$state_dir"
+
+# The pipe that pause reads. Opened for reading and writing, it never reaches its end.
+mkfifo "$state_dir/idle"
+exec {idle}<> "$state_dir/idle"
+
+check_settings
+
+start_service dbus dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --nofork --nopidfile
+
+# -noreset: without it the server starts over each time its last client disconnects, and
+# until the window manager is up every probe below is a last client.
+start_service xvfb Xvfb "$DISPLAY" -screen 0 "${SCREEN_WIDTH}x${SCREEN_HEIGHT}x${SCREEN_DEPTH}" \
+  -nolisten tcp -noreset
+
+wait_for "the display" xdpyinfo
+
+start_vnc
+
+# The window manager comes after everything that is only started: desktop-ready looks for
+# it, so by the time the container is healthy everything above has been started.
+start_service openbox openbox --config-file /etc/desktop/window-manager.xml
+
+wait_for "the window manager" wmctrl -m
+
+start_control
+
+# What the display is, read from the display. A display server given a size it can't hold
+# makes another without complaint, and saying what was asked for would hide that.
+read -r width height depth < <(display_geometry) || give_up "the display does not say what size it is"
+
+[[ "$width $height $depth" == "$SCREEN_WIDTH $SCREEN_HEIGHT $SCREEN_DEPTH" ]] \
+  || give_up "the display is ${width}x${height}x${depth}, not the ${SCREEN_WIDTH}x${SCREEN_HEIGHT}x${SCREEN_DEPTH} asked for"
+
+say "the display is ready: ${width}x${height}x${depth} on $DISPLAY"
+
+run_start_hooks &
+hooks_pid=$!
+
+while true; do
+  check_session
+  check_hooks
+
+  pause 0.2
+done

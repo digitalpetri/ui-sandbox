@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MISE_USE_VERSIONS_HOST: "false"
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: jdx/mise-action@v5
+        with:
+          version: "2026.12.4"
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Install Java 17
+        run: |
+          mise install java@temurin-17.0.21+9
+          echo "TEST_JAVA_HOME=$(mise where java@temurin-17.0.21+9)" >> "$GITHUB_ENV"
+
+      - name: Check
+        run: |
+          mise exec -- ./gradlew build --continue
+          mise exec -- ./gradlew test headlessTest --continue \
+            -PtestJava=17 \
+            "-Dorg.gradle.java.installations.paths=$TEST_JAVA_HOME" \
+            --rerun-tasks --no-build-cache
+          tools/config-test
+          tools/ui-test
+          tools/ui-mcp-test
+          tools/init-test
+          tools/ui-tour-review-test
+          tools/scrub-check-test
+          tools/mcp-relay-test
+          tools/ui config check
+          tools/ui init --check
+
+      - name: Package
+        run: tools/release-tarball "${GITHUB_REF_NAME#v}" build/release
+
+      - name: Exercise the release archive
+        run: tools/release-test "build/release/ui-sandbox-${GITHUB_REF_NAME#v}.tar.gz"
+
+      - name: Attest
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: "build/release/ui-sandbox-*.tar.gz"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/release-tarball --publish "${GITHUB_REF_NAME#v}" build/release

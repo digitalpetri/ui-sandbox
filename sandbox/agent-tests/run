@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Usage: sandbox/agent-tests/run <output directory> [<Gradle argument>...]
+#
+# Runs the Swing agent's windowed tests on the display of the container it is in. They send
+# real input, so the display has to be theirs alone. `tools/ui agent-tests` starts a sandbox
+# for them, and runs this in it from the repository's mount.
+#
+# Gradle writes its build beside the sources, and the repository is read-only here. So this
+# builds a copy of the sources, made in the container and gone with it: every run compiles
+# what the worktree holds at that moment, from nothing.
+#
+# With no Gradle argument both suites run, as :swing-agent:agent:windowedTest. Arguments take
+# that task's place: `:swing-agent:agent:integrationTest --tests '*SessionIT'` runs one class.
+#
+# What is kept goes to the output directory:
+#
+#   gradle/         Gradle's own directory: its distribution and the dependencies. The first
+#                   run downloads them, about 800 MB, and every later run finds them here.
+#   test-results/   the JUnit XML, in a directory for each test task that ran
+#   reports/        Gradle's HTML report of each
+#   summary.txt     the counts of each and every failure, which are printed too
+#
+# Exits with Gradle's status: non-zero when a test failed.
+set -euo pipefail
+unset CDPATH
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+
+out="${1:?usage: run <output directory> [<Gradle argument>...]}"
+shift
+
+tasks=("$@")
+
+((${#tasks[@]} > 0)) || tasks=(:swing-agent:agent:windowedTest)
+
+copy="$HOME/agent-tests"
+built="$copy/swing-agent/agent/build"
+
+rm -rf "$copy" "$out/test-results" "$out/reports" "$out/summary.txt"
+mkdir -p "$copy"
+
+# Everything but the repository's history and what a build on the host left.
+tar --create --directory "$root" \
+  --exclude=./.git --exclude=build --exclude=.gradle --exclude=.kotlin . \
+  | tar --extract --directory "$copy"
+
+cd "$copy"
+
+status=0
+
+# Pass the container's JDK feature version as -PjavaToolchain so a Java 17 image builds and
+# runs on its own JDK without needing Java 25 installed beside it.
+toolchain_args=()
+if [[ -n ${JAVA_HOME:-} && -f $JAVA_HOME/release ]]; then
+  java_feature="$(sed -n 's/^JAVA_VERSION="\([0-9][0-9]*\).*/\1/p' "$JAVA_HOME/release" | head -n 1)"
+  if [[ -n $java_feature ]]; then
+    toolchain_args=(-PjavaToolchain="$java_feature")
+  fi
+fi
+
+# --no-daemon: nothing of Gradle's is left running on the display's machine.
+# --continue: a failure in one suite does not keep the other from running.
+GRADLE_USER_HOME="$out/gradle" ./gradlew --no-daemon --console=plain --continue \
+  ${toolchain_args[@]+"${toolchain_args[@]}"} -Pswingagent.ownDisplay=true "${tasks[@]}" || status=$?
+
+# A build that failed before any test ran has no results to keep.
+if [[ -d $built/test-results ]]; then
+  cp --recursive "$built/test-results" "$out/test-results"
+  cp --recursive "$built/reports/tests" "$out/reports"
+
+  # Gradle's own record of the run, which only Gradle reads.
+  rm -rf "$out"/test-results/*/binary
+
+  echo
+  "$root/sandbox/agent-tests/summarize" "$out/test-results" | tee "$out/summary.txt"
+  echo
+  echo "results: $out"
+fi
+
+exit "$status"

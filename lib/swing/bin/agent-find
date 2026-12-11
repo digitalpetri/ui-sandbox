@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Usage: agent-find [--main <name> | --pid <process id> | --window <window id>]
+# Finds the Swing agent of an application in this container, and prints which port it has
+# and which JVM it is in:
+#
+#   {"port": 7801, "pid": 4973, "main": "com.example.Main", "executable": "/opt/java/25/bin/java", "startedAtEpochMs": 1794462156920}
+#
+#   --main     the agent in the JVM that was started with this main class, or this jar.
+#   --pid      the agent in this process.
+#   --window   the agent in the process a window belongs to: the window's id, as the
+#              window helper lists it.
+#
+# With nothing to go by it prints every agent there is, as a list in the order of their
+# ports, which is empty when there is none.
+#
+# Why it is needed. Every JVM in the container that is started with the agent has the one
+# token and the one range of ports, and each that shows a window takes the first port of the
+# range that is free at that moment. So a port says nothing of who has it. Each port of the
+# range is asked `server/discover`, and an agent says which JVM it is in.
+#
+# Mounted from the tool's home into /opt/ui-sandbox/swing/ at `up`, so it works with every
+# base and project image without being baked into any image.
+#
+# It exits non-zero, and says why, when no agent is the one asked for, or when more than one
+# is: two JVMs started with one main class are told apart by their processes or their
+# windows. An application whose window is not up yet has no agent yet.
+#
+# SWING_AGENT_TOKEN   the token every agent in the container was given. Required.
+# SWING_AGENT_PORT    the port, or the range of ports, the agents were given. Left out, it
+#                     is the agent's own: 7800 to 7815.
+set -euo pipefail
+
+source /usr/local/lib/desktop/common.sh
+source /opt/ui-sandbox/swing/lib/agents.sh
+
+help_if_asked "$@"
+
+usage="usage: agent-find [--main <name> | --pid <process id> | --window <window id>]"
+
+by="${1:-}"
+wanted="${2:-}"
+
+case "$#" in
+  0) ;;
+  2) [[ $by == --main || $by == --pid || $by == --window ]] || fail "$usage" ;;
+  *) fail "$usage" ;;
+esac
+
+[[ -n ${SWING_AGENT_TOKEN:-} ]] || fail "SWING_AGENT_TOKEN is not set: an agent serves nothing without a token, so there is none to find"
+
+[[ $agent_ports != 0 ]] \
+  || fail "SWING_AGENT_PORT is 0: the system chose each agent's port, and only an agent's own line says which"
+
+[[ $agent_ports =~ ^[1-9][0-9]*(-[0-9]+)?$ ]] \
+  || fail "SWING_AGENT_PORT must be a port or a range of ports, such as 7800-7815, not '$agent_ports'"
+
+# A window is a way to name a process.
+if [[ $by == --window ]]; then
+  windows="$(window list)" || fail "the display's windows can't be listed"
+
+  # The variable in the filter is jq's own.
+  # shellcheck disable=SC2016
+  pid="$(jq --arg id "$wanted" 'first(.[] | select(.id == $id) | .pid)' <<< "$windows")"
+
+  [[ -n $pid ]] || fail "the display has no window $wanted"
+
+  by=--pid
+  wanted="$pid"
+fi
+
+if [[ $by == --pid && ! $wanted =~ ^[1-9][0-9]*$ ]]; then
+  fail "a process id is a number, not '$wanted'"
+fi
+
+found="$(agents | jq --slurp --compact-output .)"
+
+# The variables in the filters below are jq's own.
+
+if [[ -z $by ]]; then
+  # shellcheck disable=SC2016
+  print_json --argjson found "$found" '$found'
+  exit 0
+fi
+
+# shellcheck disable=SC2016
+case "$by" in
+  --main) matches="$(jq --compact-output --arg main "$wanted" 'map(select(.main == $main))' <<< "$found")" ;;
+  --pid) matches="$(jq --compact-output --argjson pid "$wanted" 'map(select(.pid == $pid))' <<< "$found")" ;;
+esac
+
+what="started with $wanted"
+
+if [[ $by == --pid ]]; then
+  what="in process $wanted"
+fi
+
+there="$(jq --raw-output 'map("\(.main // "a JVM that does not say") in process \(.pid) on \(.port)") | join("; ")' <<< "$found")"
+
+case "$(jq 'length' <<< "$matches")" in
+  0) fail "no agent on a port of $agent_ports is in a JVM $what; there: ${there:-no agent}" ;;
+  1) ;;
+  *) fail "more than one agent is in a JVM $what, so name the one meant by its process or its window; there: $there" ;;
+esac
+
+# shellcheck disable=SC2016
+print_json --argjson matches "$matches" '$matches[0]'

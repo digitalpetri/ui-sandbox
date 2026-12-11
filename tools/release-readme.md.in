@@ -1,0 +1,16 @@
+# ui-sandbox @VERSION@
+
+This distribution includes the host CLI, stdio MCP server, Swing agent and Docker build
+contexts. Keep the archive layout intact. The wrappers in a project point at this installation.
+
+In the root of a Git project, make sure Git ignores `build/ui/` before running
+`/path/to/ui-sandbox-@VERSION@/bin/ui init --no-mise`. The command prints the remaining
+wrapper setup steps. Run `bin/ui help` for commands or read the
+[installation guide](https://github.com/digitalpetri/ui-sandbox/blob/v@VERSION@/docs/install.md)
+for a complete example.
+
+- [Usage guide](https://github.com/digitalpetri/ui-sandbox/blob/v@VERSION@/docs/guide.md)
+- [Project configuration](https://github.com/digitalpetri/ui-sandbox/blob/v@VERSION@/docs/config.md)
+- [Project images](https://github.com/digitalpetri/ui-sandbox/blob/v@VERSION@/docs/images.md)
+- [Release notes](CHANGELOG.md)
+- [MIT license](LICENSE)

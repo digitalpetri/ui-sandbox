@@ -1,0 +1,7 @@
+# What a build of this image is never handed, whatever lies in the directory.
+#
+# Python leaves a __pycache__ beside a file that anything imports. Whoever tries the library
+# on the machine that builds leaves one here, and without this line `COPY lib/` would put
+# it into the image: bytecode of another Python, which the image's own never reads.
+**/__pycache__
+**/*.pyc

@@ -1,0 +1,704 @@
+#!/usr/bin/env python3
+"""The control server: how a caller sees the display and drives it, over HTTP on port 7900.
+
+- The token comes from DESKTOP_CONTROL_TOKEN and is checked before anything else.
+- Nothing unwritten is tolerated: a request is what the contract says or it is refused, and
+  a refused request does nothing.
+- Typed text stays in the request's body. Nothing here logs an argument, starts a process,
+  or puts what it was sent into a message.
+- One call at a time reaches the display. A call that does not answer within its bound is
+  answered for with 504.
+"""
+
+import base64
+import concurrent.futures
+import hmac
+import json
+import os
+import re
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, "/usr/local/lib/desktop")
+
+import pictures  # noqa: E402
+from display import Display, DisplayError  # noqa: E402
+from inputs import BUTTONS, Inputs, UnknownKey, Untypable  # noqa: E402
+from windows import PLACES, NoSuchWindow, NotPlaced, Windows, WindowError, frame_of  # noqa: E402
+
+NAME = "desktop-control"
+VERSION = "1.1.0"
+PROTOCOL = 1
+PORT = 7900
+
+# The contract's bounds on a call, in seconds.
+CALL_SECONDS = 5
+TYPE_SECONDS = 120
+
+# How long a caller that has connected may take to send its request.
+REQUEST_SECONDS = 60
+
+# The largest body a request may have: 4,000 characters, each as two escaped halves, and
+# room for the rest of the call.
+MOST_BODY_BYTES = 64 * 1024
+
+# The most pixels a condition's rectangle may hold, so that the answer that carries its
+# picture stays small.
+MOST_CONDITION_PIXELS = 65536
+
+MOST_TEXT = 4000
+MOST_KEYS = 32
+MOST_SCALED = 16384
+
+WHOLE_NUMBER = re.compile(r"0|[1-9][0-9]{0,8}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+TOKEN = re.compile(r"[!-~]+")
+
+
+class Refusal(Exception):
+    """An answer that is not 200: its status, its code, and a message for a person."""
+
+    def __init__(self, status, code, message, **more):
+        super().__init__(message)
+
+        self.status = status
+        self.body = {"error": {"code": code, "message": message, **more}}
+
+
+def invalid(message):
+    return Refusal(400, "invalid_request", message)
+
+
+class Desktop:
+    """What the calls do. Every method here runs alone: see Server.carry_out."""
+
+    def __init__(self):
+        self.display = Display()
+        self.windows = Windows(self.display)
+        self.pictures = pictures.Pictures(self.display)
+        self.inputs = Inputs(self.display)
+
+    def size(self):
+        width, height, _ = self.display.geometry()
+
+        return width, height
+
+    def health(self):
+        display = self.display
+        width, height, depth = display.geometry()
+
+        # The window manager names itself on a window of its own, which the root points to.
+        manager = (display.property(display.root, "_NET_SUPPORTING_WM_CHECK") or [0])[0]
+        name = display.property(manager, "_NET_WM_NAME") if manager else None
+        version = display.property(display.root, "_OB_VERSION")
+
+        # The names of the keyboard's rules, model, layout, variant and options.
+        keyboard = (display.property(display.root, "_XKB_RULES_NAMES") or "").split("\0")
+
+        return {
+            "server": {"name": NAME, "version": VERSION, "protocol": PROTOCOL},
+            "display": {"width": width, "height": height, "depth": depth, "scale": 1},
+            "windowManager": " ".join(part for part in (name, version) if part) or "none",
+            "image": _image(),
+            "keyboardLayout": keyboard[2] if len(keyboard) > 2 and keyboard[2] else "unknown",
+        }
+
+    def screenshot(self, rectangle, size, with_pointer):
+        x, y, width, height = rectangle
+        pixels = self.pictures.pixels(x, y, width, height)
+        pointer = None
+
+        if with_pointer:
+            pointer_x, pointer_y = self.display.pointer()
+            pointer = (pointer_x - x, pointer_y - y)
+
+        return pictures.png(pixels, pointer, size)
+
+    # --- The tools --------------------------------------------------------------------------
+
+    def list_windows(self):
+        return {"windows": self.windows.list()}
+
+    def window_at(self, x, y):
+        return self.windows.at(x, y)
+
+    def windows_in(self, x, y, width, height):
+        return {"windows": self.windows.in_rectangle(x, y, width, height)}
+
+    def pointer(self):
+        x, y = self.display.pointer()
+
+        return {"x": x, "y": y}
+
+    def raise_window(self, identifier):
+        return self.windows.raise_window("id", identifier)
+
+    def place(self, identifier, x, y, width, height):
+        return self.windows.place(identifier, x, y, width, height)
+
+    def put(self, identifier, place, size):
+        return self.windows.put("id", identifier, place, size)
+
+    def point(self, act, condition):
+        """Carries out pointer input, if the rectangle it depends on shows what it should.
+
+        The display is held still from the look to the first input, so no program can
+        draw in between. Then it is let go: an application has to answer a drag as it goes.
+        """
+        changed = None
+
+        with self.display.held_still():
+            if condition is not None:
+                rectangle, expected = condition
+                seen = self.pictures.pixels(*rectangle)
+
+                if pictures.digest(seen) != expected:
+                    changed = seen
+
+            if changed is None:
+                next(act)
+
+        if changed is not None:
+            act.close()
+
+            return {
+                "done": False,
+                "sha256": pictures.digest(changed),
+                "png": base64.b64encode(pictures.png(changed)).decode("ascii"),
+            }
+
+        for _ in act:
+            pass
+
+        return {"done": True}
+
+    def keys(self, combinations, window):
+        """Carries out keyboard input, if the window it depends on is the active one."""
+
+        def other():
+            active = self.windows.active()
+
+            return None if window is None or window == active else {"done": False, "active": active}
+
+        # Looked at twice. The first look saves lending keys for input that will not be
+        # made. The second is the one that counts: from it to the first key the display is
+        # held still, so the active window can't change in between.
+        answer = other()
+
+        if answer is None:
+            act = self.inputs.strike(combinations)
+
+            with self.display.held_still():
+                answer = other()
+
+                if answer is None:
+                    next(act)
+
+            if answer is None:
+                for _ in act:
+                    pass
+
+                return {"done": True}
+
+            act.close()
+
+        return answer
+
+
+class Arguments:
+    """A call's arguments, taken one by one. Whatever is left at the end was not asked for."""
+
+    def __init__(self, given, size):
+        if not isinstance(given, dict):
+            raise invalid("arguments must be an object")
+
+        self._given = dict(given)
+        self._width, self._height = size
+
+    def done(self):
+        if self._given:
+            raise invalid(f"{len(self._given)} arguments are not this tool's")
+
+    def given(self, name):
+        """Whether an argument is there, and not yet taken."""
+        return name in self._given
+
+    def take(self, name, kind, default=None, required=True):
+        if name not in self._given:
+            if required:
+                raise invalid(f"{name} is missing")
+
+            return default
+
+        value = self._given.pop(name)
+
+        # A boolean is a whole number to Python, and not to the contract.
+        if not isinstance(value, kind) or isinstance(value, bool):
+            raise invalid(f"{name} is not of the right type")
+
+        return value
+
+    def whole(self, name, low, high, default=None, required=True):
+        value = self.take(name, int, default, required)
+
+        if value is not None and not low <= value <= high:
+            raise invalid(f"{name} must be from {low} to {high}")
+
+        return value
+
+    def point(self, x=None, y=None):
+        if x is None:
+            x, y = self.take("x", int), self.take("y", int)
+
+        if not (0 <= x < self._width and 0 <= y < self._height):
+            raise invalid(f"the point {x}, {y} is outside the display")
+
+        return x, y
+
+    def path(self):
+        points = self.take("path", list)
+
+        if not 2 <= len(points) <= 64:
+            raise invalid("path must hold 2 to 64 points")
+
+        for point in points:
+            if not (isinstance(point, list) and len(point) == 2 and all(type(number) is int for number in point)):
+                raise invalid("a point of path is not [x, y]")
+
+        return [self.point(*point) for point in points]
+
+    def button(self):
+        button = self.take("button", str, "left", required=False)
+
+        if button not in BUTTONS:
+            raise invalid("button must be left, middle or right")
+
+        return button
+
+    def condition(self):
+        """`if`: the rectangle that must show what the caller saw, and that picture's hash."""
+        given = self.take("if", dict, required=False)
+
+        if given is None:
+            return None
+
+        if set(given) != {"rectangle", "sha256"} or not isinstance(given["rectangle"], dict):
+            raise invalid("if must hold rectangle and sha256")
+
+        if not (isinstance(given["sha256"], str) and SHA256.fullmatch(given["sha256"])):
+            raise invalid("if.sha256 must be 64 hexadecimal digits in lower case")
+
+        sides = given["rectangle"]
+
+        if set(sides) != {"x", "y", "width", "height"} or not all(type(side) is int for side in sides.values()):
+            raise invalid("if.rectangle must hold x, y, width and height as whole numbers")
+
+        if sides["width"] * sides["height"] > MOST_CONDITION_PIXELS:
+            raise invalid(f"if.rectangle holds more than {MOST_CONDITION_PIXELS} pixels")
+
+        return self.rectangle(sides["x"], sides["y"], sides["width"], sides["height"]), given["sha256"]
+
+    def rectangle(self, x, y, width, height):
+        if not (width >= 1 and height >= 1 and 0 <= x and 0 <= y and x + width <= self._width and y + height <= self._height):
+            raise invalid(f"the rectangle {width}x{height} at {x}, {y} is not inside the display")
+
+        return x, y, width, height
+
+
+def call(desktop, tool, given):
+    """One tool, with its arguments checked. Nothing is carried out for a request that is
+    refused: every check comes before the first act."""
+    arguments = Arguments(given, desktop.size())
+
+    if tool == "windows":
+        arguments.done()
+
+        return desktop.list_windows()
+
+    if tool == "pointer":
+        arguments.done()
+
+        return desktop.pointer()
+
+    if tool == "window_at":
+        point = arguments.point()
+        arguments.done()
+
+        return desktop.window_at(*point)
+
+    if tool == "windows_in":
+        rectangle = arguments.rectangle(*(arguments.take(side, int) for side in ("x", "y", "width", "height")))
+        arguments.done()
+
+        return desktop.windows_in(*rectangle)
+
+    if tool == "move":
+        point, condition = arguments.point(), arguments.condition()
+        arguments.done()
+
+        return desktop.point(desktop.inputs.move(*point), condition)
+
+    if tool == "click":
+        point, button = arguments.point(), arguments.button()
+        count, condition = arguments.whole("count", 1, 3, 1, required=False), arguments.condition()
+        arguments.done()
+
+        return desktop.point(desktop.inputs.click(*point, button, count), condition)
+
+    if tool == "drag":
+        path, button, condition = arguments.path(), arguments.button(), arguments.condition()
+        arguments.done()
+
+        return desktop.point(desktop.inputs.drag(path, button), condition)
+
+    if tool == "scroll":
+        point = arguments.point()
+        dy = arguments.whole("dy", -100, 100, 0, required=False)
+        dx = arguments.whole("dx", -100, 100, 0, required=False)
+        condition = arguments.condition()
+        arguments.done()
+
+        if dy == 0 and dx == 0:
+            raise invalid("dy and dx are not both 0")
+
+        return desktop.point(desktop.inputs.scroll(*point, dy, dx), condition)
+
+    if tool == "type":
+        text, window = arguments.take("text", str), arguments.take("window", str, required=False)
+        arguments.done()
+
+        if not 1 <= len(text) <= MOST_TEXT:
+            raise invalid(f"text must hold 1 to {MOST_TEXT} characters")
+
+        return desktop.keys(desktop.inputs.spelled(text), window)
+
+    if tool == "key":
+        keys, window = arguments.take("keys", list), arguments.take("window", str, required=False)
+        arguments.done()
+
+        if not 1 <= len(keys) <= MOST_KEYS or not all(isinstance(key, str) for key in keys):
+            raise invalid(f"keys must hold 1 to {MOST_KEYS} names")
+
+        return desktop.keys(desktop.inputs.named(keys), window)
+
+    if tool == "raise":
+        identifier = arguments.take("id", str)
+        arguments.done()
+
+        return desktop.raise_window(identifier)
+
+    if tool == "place":
+        identifier = arguments.take("id", str)
+        place = arguments.take("place", str, required=False)
+
+        if place is not None and (arguments.given("x") or arguments.given("y")):
+            raise invalid("a place is named or given as x and y, not both")
+
+        point = arguments.point() if place is None else None
+        width = arguments.whole("width", 1, MOST_SCALED, required=False)
+        height = arguments.whole("height", 1, MOST_SCALED, required=False)
+        arguments.done()
+
+        if (width is None) != (height is None):
+            raise invalid("width and height come together or not at all")
+
+        if place is None:
+            return desktop.place(identifier, *point, width, height)
+
+        if place not in PLACES:
+            raise invalid("place is maximized, centered, left_half or right_half")
+
+        if width is not None and place != "centered":
+            raise invalid("only centered takes a width and a height")
+
+        size = None if width is None else (width, height)
+
+        # A centered frame that does not fit on the display is refused, as a rectangle
+        # outside it is: before anything is done.
+        try:
+            frame_of(place, size, *desktop.size())
+        except WindowError as unfit:
+            raise invalid(str(unfit)) from None
+
+        return desktop.put(identifier, place, size)
+
+    raise Refusal(404, "unknown_tool", f"there is no tool named {tool}")
+
+
+def screenshot(desktop, query):
+    """GET /screenshot: the query, checked, and then the picture and the display's size."""
+    # Taken as it is written, with no escape undone: a number written with percent escapes
+    # is a number written another way than the contract writes it.
+    pairs = [pair.partition("=") for pair in query.split("&")] if query else []
+
+    if not all(separator for _, separator, _ in pairs):
+        raise invalid("the query is not name=value pairs")
+
+    given = {name: value for name, _, value in pairs}
+
+    if len(given) != len(pairs) or not set(given) <= {"x", "y", "width", "height", "to_width", "to_height", "pointer"}:
+        raise invalid("the query holds a parameter twice, or one that /screenshot does not take")
+
+    if not all(WHOLE_NUMBER.fullmatch(value) for value in given.values()):
+        raise invalid("every parameter of /screenshot is a whole number")
+
+    numbers = {name: int(value) for name, value in given.items()}
+    display = desktop.size()
+    sides = [numbers.get(side) for side in ("x", "y", "width", "height")]
+
+    if None not in sides:
+        rectangle = Arguments({}, display).rectangle(*sides)
+    elif sides == [None] * 4:
+        rectangle = (0, 0, *display)
+    else:
+        raise invalid("x, y, width and height come together or not at all")
+
+    size = numbers.get("to_width"), numbers.get("to_height")
+
+    if size == (None, None):
+        size = None
+    elif None in size or not all(1 <= side <= MOST_SCALED for side in size):
+        raise invalid(f"to_width and to_height come together, each from 1 to {MOST_SCALED}")
+
+    if numbers.get("pointer", 0) not in (0, 1):
+        raise invalid("pointer is 0 or 1")
+
+    return desktop.screenshot(rectangle, size, numbers.get("pointer", 0) == 1), "{}x{}".format(*display)
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, token):
+        super().__init__(("0.0.0.0", PORT), Handler)
+
+        self.token = token.encode("ascii")
+        self.desktop = Desktop()
+
+        # One thread carries out every call, in turn: the display's library takes one
+        # caller at a time, and input from two calls must not be mixed.
+        self._turn = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+
+    def handle_error(self, request, client_address):
+        # A caller that went away in the middle of an answer. The library would print the
+        # whole of what it was doing.
+        _log(f"a connection ended with {sys.exc_info()[0].__name__}")
+
+    def carry_out(self, seconds, work, *arguments):
+        """Carries out a call, or refuses it with 504 once its time is up.
+
+        A call that is past its time is not ended: it still has the display. Every call
+        after it waits its turn, and is answered for with 504 in its own time.
+        """
+        waiting = self._turn.submit(work, self.desktop, *arguments)
+
+        try:
+            return waiting.result(timeout=seconds)
+        except concurrent.futures.TimeoutError:
+            waiting.cancel()
+
+            raise Refusal(504, "timeout", f"the call did not answer within {seconds} s") from None
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = REQUEST_SECONDS
+
+    def version_string(self):
+        # What the Server header says: this server, and nothing of what it is made with.
+        return f"{NAME}/{VERSION}"
+
+    def __getattr__(self, name):
+        # Every method comes here, so that every request gets this server's answers and
+        # none the library's.
+        if name.startswith("do_"):
+            return self.answer
+
+        raise AttributeError(name)
+
+    def answer(self):
+        try:
+            status, (headers, body) = 200, self.respond()
+        except Refusal as refusal:
+            status, headers, body = refusal.status, {"Content-Type": "application/json"}, _json(refusal.body)
+
+        if status == 401:
+            headers["WWW-Authenticate"] = "Bearer"
+
+        # One request to a connection. A connection kept open and then dropped while it sat
+        # idle would make a caller's library send a call twice, or fail one that never ran.
+        self.close_connection = True
+
+        self.send_response(status)
+
+        for name, value in headers.items():
+            self.send_header(name, value)
+
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+        if status != 200:
+            _log(f"{self.command} {self.path.partition('?')[0][:40]} {status} {json.loads(body)['error']['code']}")
+
+    def respond(self):
+        """The answer to a request, as its headers and its body."""
+        body = self.body()
+
+        # The token comes before the path: without it a caller learns nothing, not even
+        # what is here.
+        given = self.headers.get("Authorization", "").encode("latin-1")
+
+        if not hmac.compare_digest(given, b"Bearer " + self.server.token):
+            raise Refusal(401, "unauthorized", "the request does not carry this server's token")
+
+        path, _, query = self.path.partition("?")
+        request = (self.command, path)
+
+        try:
+            if request == ("GET", "/health"):
+                if query or body:
+                    raise invalid("/health takes no parameter and no body")
+
+                return {"Content-Type": "application/json"}, _json(self.server.carry_out(CALL_SECONDS, Desktop.health))
+
+            if request == ("GET", "/screenshot"):
+                if body:
+                    raise invalid("/screenshot takes no body")
+
+                picture, display = self.server.carry_out(CALL_SECONDS, screenshot, query)
+
+                return {"Content-Type": "image/png", "X-Display": display}, picture
+
+            if request == ("POST", "/call"):
+                if query:
+                    raise invalid("/call takes no parameter")
+
+                tool, arguments = self.tool(body)
+                seconds = TYPE_SECONDS if tool == "type" else CALL_SECONDS
+
+                result = self.server.carry_out(seconds, call, tool, arguments)
+
+                return {"Content-Type": "application/json"}, _json({"result": result})
+        except UnknownKey as unknown:
+            raise Refusal(400, "unknown_key", str(unknown), key=unknown.element) from None
+        except Untypable as untypable:
+            raise Refusal(400, "untypable", str(untypable), position=untypable.position) from None
+        except NoSuchWindow as missing:
+            raise Refusal(404, "no_such_window", str(missing)) from None
+        except NotPlaced as refused:
+            raise Refusal(409, "not_placed", str(refused), window=refused.window) from None
+        except DisplayError as failure:
+            raise Refusal(500, "failed", str(failure)) from None
+        except Refusal:
+            raise
+        except Exception as failure:  # noqa: BLE001
+            # Its kind and no more: what it says might hold what the request held.
+            raise Refusal(500, "failed", f"the call failed with {type(failure).__name__}") from None
+
+        raise Refusal(404, "not_found", f"there is nothing at {self.command} {path[:80]}")
+
+    def body(self):
+        """The request's body, which must say how long it is."""
+        length = self.headers.get("Content-Length")
+
+        if length is None and "Transfer-Encoding" not in self.headers:
+            return b""
+
+        if length is None or not WHOLE_NUMBER.fullmatch(length) or int(length) > MOST_BODY_BYTES:
+            raise invalid(f"a body needs a Content-Length of at most {MOST_BODY_BYTES}")
+
+        return self.rfile.read(int(length))
+
+    def tool(self, body):
+        """A call's two fields: the tool's name and its arguments."""
+        try:
+            request = json.loads(
+                body.decode("utf-8"), object_pairs_hook=_object, parse_int=_whole, parse_constant=_no_number
+            )
+        except ValueError:
+            raise invalid("the body is not JSON in UTF-8") from None
+
+        if not isinstance(request, dict) or set(request) != {"tool", "arguments"} or not isinstance(request["tool"], str):
+            raise invalid("the body must be {tool, arguments}, and nothing else")
+
+        return request["tool"], request["arguments"]
+
+    def send_error(self, code, message=None, explain=None):
+        # What the library answers to a request it can't read at all. It gets the contract's
+        # form.
+        body = _json({"error": {"code": "invalid_request", "message": "the request is not HTTP this server reads"}})
+
+        self.close_connection = True
+        self.send_response(400)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *arguments):
+        # The library logs each request's first line. This server logs refusals only, and
+        # says so itself: a line for every picture would bury everything else.
+        pass
+
+
+def _object(pairs):
+    """A JSON object, refused if it holds a name twice: which one was meant is a guess."""
+    if len({name for name, _ in pairs}) != len(pairs):
+        raise ValueError("a name twice")
+
+    return dict(pairs)
+
+
+def _whole(written):
+    """A whole number of a body, refused if it is written another way than the contract
+    writes it."""
+    if written == "-0":
+        raise ValueError("zero with a sign")
+
+    return int(written)
+
+
+def _no_number(written):
+    raise ValueError(f"{written} is not a number")
+
+
+def _json(value):
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _image():
+    """The image this container was made from, as its build wrote it down."""
+    try:
+        with open("/etc/desktop/image", encoding="utf-8") as file:
+            return file.read().strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
+def _log(line):
+    print(line, flush=True)
+
+
+def main():
+    token = os.environ.get("DESKTOP_CONTROL_TOKEN", "")
+
+    if not TOKEN.fullmatch(token):
+        sys.exit("control-server: DESKTOP_CONTROL_TOKEN must be visible ASCII with no space")
+
+    server = Server(token)
+
+    _log(f"{NAME} {VERSION} listens on port {PORT}, protocol {PROTOCOL}")
+
+    # A display that stops answering leaves a call inside the library for ever. The calls
+    # after it are answered for with 504, and the server itself goes on serving.
+    threading.excepthook = lambda failure: _log(f"a thread ended with {failure.exc_type.__name__}")
+
+    server.serve_forever()
+
+
+main()

@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Build a portable, offline review page from two UI tour directories."""
+
+import argparse
+import base64
+from html import escape
+import json
+from pathlib import Path
+import re
+from struct import unpack
+
+
+NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+FINDING = re.compile(r"[A-Z]+[1-9][0-9]*")
+
+
+def load_run(directory):
+    states = {}
+    scales = set()
+    pictures = {picture.stem: picture for picture in directory.glob("*.png")}
+    captions = {caption.stem: caption for caption in directory.glob("*.json")}
+    if not directory.is_dir():
+        raise ValueError(f"Tour directory does not exist: {directory}")
+    if pictures.keys() != captions.keys():
+        missing = sorted(pictures.keys() ^ captions.keys())
+        raise ValueError(f"Every PNG needs a JSON caption and vice versa in {directory}: {', '.join(missing)}")
+
+    for name, picture in pictures.items():
+        metadata = json.loads(captions[name].read_text(encoding="utf-8"))
+        caption = metadata.get("caption") if isinstance(metadata, dict) else None
+        if not NAME.fullmatch(name) or not isinstance(caption, str) or not caption.strip():
+            raise ValueError(f"Invalid state name or missing caption: {captions[name]}")
+        scale = metadata.get("scale", 1)
+        if type(scale) is not int or scale not in (1, 2):
+            raise ValueError(f"Invalid capture scale: {captions[name]}")
+        scales.add(scale)
+        states[name] = (picture, caption)
+    if len(scales) > 1:
+        raise ValueError(f"Tour directory contains captures at different scales: {directory}")
+    return states, next(iter(scales), None)
+
+
+def load_findings(path):
+    if path is None:
+        return {}
+    findings = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(findings, dict) or any(
+        not NAME.fullmatch(name) or not isinstance(numbers, list)
+        or any(not isinstance(number, str) or not FINDING.fullmatch(number) for number in numbers)
+        for name, numbers in findings.items()
+    ):
+        raise ValueError("Findings must map state names to arrays of finding numbers")
+    return findings
+
+
+def figure(side, state, scale):
+    if state is None:
+        return f'<figure><figcaption><strong>{side}</strong> · No capture</figcaption></figure>'
+    picture, caption = state
+    data = picture.read_bytes()
+    if len(data) < 24 or data[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR":
+        raise ValueError(f"Invalid PNG header: {picture}")
+    width, height = unpack(">II", data[16:24])
+    png = base64.b64encode(data).decode("ascii")
+    return (
+        f'<figure><figcaption><strong>{side}</strong> · {escape(caption)}</figcaption>'
+        f'<img loading="lazy" width="{width // scale}" height="{height // scale}" '
+        f'src="data:image/png;base64,{png}" alt="{escape(caption)}"></figure>'
+    )
+
+
+def card(name, before, after, scale, findings):
+    status = " <small>New</small>" if before is None else " <small>Gone</small>" if after is None else ""
+    finding_text = f'<p>Findings: {", ".join(findings)}</p>' if findings else ""
+    radios = "\n".join(
+        f'<label><input type="radio" name="{name}" value="{mark}"> {mark.title()}</label>'
+        for mark in ("accept", "redo", "note")
+    )
+    return f'''<section id="{name}" data-state="{name}" aria-labelledby="{name}-title">
+  <h2 id="{name}-title">{name}{status}</h2>
+  {finding_text}
+  <div class="pictures">
+    {figure("Before", before, scale)}
+    {figure("After", after, scale)}
+  </div>
+  <fieldset>
+    <legend>Verdict</legend>
+    {radios}
+    <button type="button" data-clear>Clear</button>
+    <label class="notes">Note <textarea rows="2"></textarea></label>
+  </fieldset>
+</section>'''
+
+
+def build(before, after, scale, findings):
+    names = sorted(before.keys() | after.keys())
+    if not names:
+        raise ValueError("There are no tour captures in either directory")
+
+    page = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
+    navigation = "\n".join(f'<li><a href="#{name}">{name}</a></li>' for name in names)
+    cards = "\n".join(card(name, before.get(name), after.get(name), scale, findings.get(name, []))
+                      for name in names)
+    return page.replace("<!-- navigation -->", navigation).replace("<!-- states -->", cards)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("before", type=Path)
+    parser.add_argument("after", type=Path)
+    parser.add_argument("output", type=Path, help="HTML file to write")
+    parser.add_argument("--findings", type=Path, help="JSON object mapping state names to finding numbers")
+    args = parser.parse_args()
+    try:
+        before, before_scale = load_run(args.before)
+        after, after_scale = load_run(args.after)
+        if before_scale and after_scale and before_scale != after_scale:
+            raise ValueError(
+                f"Cannot compare tour runs at different scales (before: {before_scale}x, after: {after_scale}x)"
+            )
+        page = build(before, after, before_scale or after_scale, load_findings(args.findings))
+        args.output.write_text(page, encoding="utf-8")
+    except (OSError, ValueError) as failure:
+        parser.error(str(failure))
+
+
+if __name__ == "__main__":
+    main()

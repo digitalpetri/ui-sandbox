@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Usage: app-stop <name>
+# Stops an application that app-start began: SIGTERM, then SIGKILL after 10 s. Both go to the
+# application's whole process group. Exits 0 with its exit status if it had already ended.
+#
+# An application is the command and whatever stays in its process group. A process that
+# leaves the group, with setsid for one, is no longer part of it: app-status does not see it
+# and app-stop does not stop it.
+set -euo pipefail
+
+source /usr/local/lib/desktop/common.sh
+
+help_if_asked "$@"
+
+(($# == 1)) || fail "usage: app-stop <name>"
+
+name="$1"
+state="$apps_state/$name"
+
+require_name "$name"
+
+[[ -d $state ]] || fail "no application named $name has been started"
+
+# One app-start or app-stop for a name at a time.
+exec {lock}> "$state/lock"
+flock "$lock"
+
+pid="$(app_pid "$name")" || fail "no application named $name has been started"
+
+if app_running "$name"; then
+  signal_app TERM "$pid"
+
+  if ! wait_while 10 app_alive "$pid"; then
+    signal_app KILL "$pid"
+    wait_while 5 app_alive "$pid" || true
+  fi
+fi
+
+if ! exit_code="$(app_exit_code "$name")"; then
+  if app_running "$name"; then
+    fail "$name (pid $pid) did not stop"
+  fi
+
+  # It did stop. What is missing is how it ended: the process that watched it was killed.
+  echo "app-stop: $name has stopped, but its exit status was lost with the process that watched it" >&2
+  exit_code=null
+fi
+
+print_json \
+  --arg name "$name" \
+  --argjson exitCode "$exit_code" \
+  '{$name, $exitCode}'

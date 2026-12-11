@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ui": {
+      "command": "tools/ui-mcp",
+      "args": ["--worktree", "."]
+    }
+  }
+}

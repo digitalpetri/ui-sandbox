@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Usage: video-run <state directory> <file> <ffmpeg argument...>
+# Runs ffmpeg for video-start and stays as its parent until it ends.
+#
+# Two things need an owner that outlives video-start. Who runs the video is written down
+# before anything else, so that a video-start killed at any moment leaves a video that the
+# next command can find and end. And when the capture ended is written down however it
+# ended: a stop, its time limit, or a kill.
+set -uo pipefail
+
+source /usr/local/lib/desktop/common.sh
+
+state="$1"
+file="$2"
+shift 2
+
+# The state directory is worked in, not named: video-start renames it once capture has
+# begun, and what is written here later has to land in it all the same.
+cd "$state" || exit 1
+
+# If the state can't be written, it was cleared a moment ago, and no video is wanted.
+echo "$file" > file || exit 1
+
+# Its pid and start time, not ffmpeg's: this process exists from the first moment, and is
+# never mistaken for another. Written beside and then renamed, so that the file is never there
+# and empty: video-start takes an empty one for a runner that is gone, and its clean-up then
+# kills a live runner. Measured natively on arm64, where 15 of 60 takeovers failed so.
+{ process_identity "$$" > runner.new && mv runner.new runner; } || exit 1
+
+child=""
+
+# A request to stop comes as SIGTERM and goes on to ffmpeg as SIGINT, on which it finishes
+# the file. It can't come as SIGINT: video-start began this script in the background, where
+# the shell ignores that signal, and a signal ignored at the start can't be trapped. The
+# trap is set before ffmpeg starts, so that no request can end this script and leave ffmpeg.
+trap '[[ -z $child ]] || kill -INT "$child" 2> /dev/null' TERM
+
+ffmpeg "$@" < /dev/null > log 2>&1 &
+
+child=$!
+
+# A signal cuts `wait` short while ffmpeg is still there, so it is asked again.
+while true; do
+  wait "$child"
+  status=$?
+
+  exists "$child" || break
+done
+
+# When capture ended, on the container's clock, and how. EPOCHREALTIME is seconds with six
+# decimals, so without its point it is microseconds. If the state is gone by now, a later
+# video-start cleared it, and nobody will ask.
+{
+  echo "$((${EPOCHREALTIME/[.,]/} / 1000)) $status" > ended.new && mv ended.new ended
+} 2> /dev/null
+
+{
+  # ffmpeg says the first of every display it opens, and it means nothing here.
+  grep -E '\[(warning|error|fatal)\]' log 2> /dev/null | grep -v 'not enough frames to estimate rate'
+
+  # ffmpeg exits 0 at its time limit and 255 when it was asked to stop.
+  case "$status" in
+    0) echo "ended at its time limit: $file" ;;
+    255) echo "finished: $file" ;;
+    *) echo "ended with status $status: $file" ;;
+  esac
+} | to_container_output video

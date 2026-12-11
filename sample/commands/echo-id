@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# prints the id the echo service keeps
+#
+# Usage: tools/ui echo-id
+# Queries the running `echo` service container over the sandbox network via the desktop
+# container and prints its kept UUID.
+set -euo pipefail
+unset CDPATH
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  echo "Usage: tools/ui echo-id"
+  echo "Prints the id kept by the sandbox's running echo service."
+  exit 0
+fi
+
+if (($# > 0)); then
+  echo "echo-id: unexpected argument '$1' (usage: tools/ui echo-id)" >&2
+  exit 2
+fi
+
+if [[ -z ${UI_SANDBOX_NAME:-} || -z ${UI_SANDBOX_DESKTOP:-} ]]; then
+  echo "echo-id: run this through 'tools/ui echo-id'" >&2
+  exit 1
+fi
+
+echo_container="${UI_SANDBOX_NAME}-service-echo"
+
+if [[ $(docker inspect --type container --format '{{.State.Running}}' "$UI_SANDBOX_DESKTOP" 2> /dev/null || true) != true ]]; then
+  echo "echo-id: the sandbox is not up: run 'tools/ui up --service echo' first" >&2
+  exit 1
+fi
+
+if [[ $(docker inspect --type container --format '{{.State.Running}}' "$echo_container" 2> /dev/null || true) != true ]]; then
+  echo "echo-id: the echo service is not running: run 'tools/ui up --service echo' or 'tools/ui service start echo'" >&2
+  exit 1
+fi
+
+docker exec "$UI_SANDBOX_DESKTOP" \
+  curl --fail --silent --max-time 5 --max-filesize 128 http://echo:8080/id 2> /dev/null \
+  | python3 -I -c '
+import re, sys
+
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+raw = sys.stdin.buffer.read(129)
+if len(raw) > 128:
+    sys.stderr.write("echo-id: echo service returned an invalid id\n")
+    sys.exit(1)
+try:
+    text = raw.decode("ascii")
+except UnicodeDecodeError:
+    sys.stderr.write("echo-id: echo service returned an invalid id\n")
+    sys.exit(1)
+if text.endswith("\r\n"):
+    text = text[:-2]
+elif text.endswith("\n") or text.endswith("\r"):
+    text = text[:-1]
+if not UUID_RE.fullmatch(text):
+    sys.stderr.write("echo-id: echo service returned an invalid id\n")
+    sys.exit(1)
+sys.stdout.write(text + "\n")
+'

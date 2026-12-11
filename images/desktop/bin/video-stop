@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Usage: video-stop
+# Stops the running video and waits for the file to be complete, then says what to collect:
+# {"file", "bytes", "seconds", "expectedSeconds", "playable"}.
+#
+# - seconds is how long the file plays. expectedSeconds is how long capture ran by the
+#   clock. A file much shorter than expected is a capture that could not keep up, or one
+#   whose ffmpeg was killed.
+# - It never fails for what became of the file. One that is empty or gone is still named,
+#   with playable false.
+# - If the last video already ended by itself, at its time limit, it says the same of that
+#   file. It prints {"running": false} only when no video was started since the container
+#   started.
+set -euo pipefail
+
+source /usr/local/lib/desktop/common.sh
+
+help_if_asked "$@"
+
+(($# == 0)) || fail "usage: video-stop"
+
+mkdir -p "$video_state"
+
+# One video-start or video-stop at a time.
+exec {lock}> "$video_state/lock"
+flock "$lock"
+
+finish_video 30 || true
+
+current="$video_state/current"
+
+if [[ ! -s $current/file ]]; then
+  print_json '{running: false}'
+  exit 0
+fi
+
+file="$(< "$current/file")"
+
+# video-run writes down when capture ended a moment after ffmpeg is gone.
+for _ in {1..20}; do
+  [[ ! -s $current/ended ]] || break
+  sleep 0.1
+done
+
+bytes="$(stat --format %s "$file" 2> /dev/null)" || bytes=0
+
+# What plays is read from the file's own packets: how many there are, and where the last one
+# ends. That holds for a file whose ffmpeg was killed too, which carries no total of its
+# own. A file that is gone, empty or not a video has none.
+read -r packets millis < <(
+  ffprobe -v error -select_streams v:0 -show_entries packet=pts_time,duration_time -of csv=p=0 "$file" 2> /dev/null \
+    | awk -F, '{ end = $1 + $2 } END { printf "%d %.0f\n", NR, end * 1000 }'
+) || true
+
+# How long capture ran by the clock: from its first frame to the moment ffmpeg ended. If
+# nothing wrote that moment down, because the runner was killed too, the file's last change
+# stands in for it.
+started="$(video_started_millis "$current")" || started=0
+ended="$(cut --delimiter=' ' --fields=1 "$current/ended" 2> /dev/null)" || ended=""
+
+if [[ -z $ended ]]; then
+  # The file's time in seconds with three decimals, so without its point it is milliseconds.
+  ended="$(stat --format %.3Y "$file" 2> /dev/null)" || ended=0
+  ended="${ended/[.,]/}"
+fi
+
+if ((started == 0 || ended < started)); then
+  ended="$started"
+fi
+
+print_json \
+  --arg file "$file" \
+  --argjson bytes "$bytes" \
+  --argjson packets "${packets:-0}" \
+  --argjson millis "${millis:-0}" \
+  --argjson expected "$((ended - started))" \
+  '{$file, $bytes, seconds: ($millis / 1000), expectedSeconds: ($expected / 1000), playable: ($packets > 0)}'

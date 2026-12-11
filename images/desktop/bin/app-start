@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Usage: app-start <name> -- <command...>
+# Starts an application in the session. Its stdout and stderr, and those of the children that
+# inherit them, go to logs/<name>.log in the out directory and to the container's output.
+# The out directory is /sandbox/out unless DESKTOP_OUT_DIR names another.
+#
+# The application keeps the environment and the working directory of this command, and is
+# given one variable more: DESKTOP_APP_OUTPUT names a pipe that is the application's output.
+# A process that was not given the application's stdout, such as one a launcher started with
+# pipes of its own before it exited, appends to it and is in the log all the same:
+#
+#   exec the-real-application >> "$DESKTOP_APP_OUTPUT" 2>&1
+#
+# The pipe is there for as long as the application runs.
+#
+# An application is the command and whatever stays in its process group. A process that
+# leaves the group, with setsid for one, is no longer part of it: app-status does not see it
+# and app-stop does not stop it.
+set -euo pipefail
+
+source /usr/local/lib/desktop/common.sh
+
+help_if_asked "$@"
+
+[[ $# -ge 3 && $2 == -- ]] || fail "usage: app-start <name> -- <command...>"
+
+name="$1"
+shift 2
+
+require_name "$name"
+
+type -P "$1" > /dev/null || fail "$1: command not found"
+
+state="$apps_state/$name"
+log="$out_dir/logs/$name.log"
+
+require_writable "$out_dir/logs"
+
+mkdir -p "$state"
+
+# One app-start or app-stop for a name at a time.
+exec {lock}> "$state/lock"
+flock "$lock"
+
+if app_running "$name"; then
+  fail "$name is already running (pid $(app_pid "$name")); stop it with app-stop first"
+fi
+
+# An application that has only just ended may not have its exit status written yet. Clearing
+# the state before that would let the old status land on the new application.
+if app_pid "$name" > /dev/null; then
+  app_exit_code "$name" > /dev/null || true
+fi
+
+rm -f "$state/pid" "$state/exit-code" "$state/runner"
+
+# Its own session and no stream of ours, so the application outlives this command and the
+# `docker exec` that ran it.
+setsid /usr/local/lib/desktop/app-run "$name" "$@" < /dev/null > /dev/null 2>&1 {lock}>&- &
+
+for _ in {1..100}; do
+  [[ -s $state/pid ]] && break
+  sleep 0.1
+done
+
+pid="$(app_pid "$name")" || fail "$name did not start"
+
+print_json \
+  --arg name "$name" \
+  --argjson pid "$pid" \
+  --arg log "$log" \
+  '{$name, $pid, $log}'

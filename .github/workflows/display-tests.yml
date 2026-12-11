@@ -1,0 +1,36 @@
+name: Display tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      java:
+        description: Java version(s) to run the windowed Swing agent suites on
+        type: choice
+        default: both
+        options:
+          - both
+          - "25"
+          - "17"
+
+concurrency:
+  group: display-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  agent-tests:
+    name: Windowed agent tests (Java ${{ matrix.java }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ${{ fromJSON((inputs.java == 'both' || !inputs.java) && '[25, 17]' || format('[{0}]', inputs.java)) }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run windowed Swing agent tests
+        run: tools/ui agent-tests --java ${{ matrix.java }}

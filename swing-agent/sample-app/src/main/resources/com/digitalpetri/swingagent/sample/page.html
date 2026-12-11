@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sample</title>
+<!-- No picture for the tab, so that the browser does not ask for one. -->
+<link rel="icon" href="data:,">
+<style>
+  body { font: 14px/1.4 sans-serif; margin: 24px; background: #fff; color: #111; }
+  h1 { font-size: 20px; }
+  h2 { font-size: 16px; margin: 0 0 8px; }
+  table { border-collapse: collapse; margin: 12px 0; }
+  th, td { border: 1px solid #999; padding: 4px 10px; text-align: left; }
+  button, input, select { font: inherit; }
+  form { margin: 16px 0; }
+  form label { margin-right: 4px; }
+  form input, form select { margin-right: 12px; }
+  output { font-weight: bold; margin-right: 16px; }
+  #message { color: #b00020; min-height: 1.4em; }
+  dialog { border: 1px solid #333; padding: 16px; }
+</style>
+</head>
+<body>
+
+<!--
+  The sample application's page: the same items, setpoint, valve and clock as its window.
+
+  Everything a person acts on has a role and a name, and nothing has to be found by an id: the
+  ids are for this page's own script. Nothing here moves by itself but the clock, so a page
+  whose clock stands still is quiet.
+-->
+
+<h1>Sample</h1>
+
+<p>
+  Clock <output id="clock" aria-label="Clock">0</output>
+  Valve <output id="valve" aria-label="Valve">closed</output>
+</p>
+
+<!-- A row is named after its item, and holds a button for each thing that can be done to it. -->
+<table aria-label="Items">
+  <thead><tr><th>Name</th><th>Type</th><th>Value</th><th>Actions</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<form id="new-item" aria-label="New item">
+  <h2>New item</h2>
+
+  <label for="name">Name</label>
+  <input id="name" name="name">
+
+  <label for="value">Value</label>
+  <input id="value" name="value">
+
+  <label for="type">Type</label>
+  <select id="type" name="type">
+    <option>Analog</option>
+    <option>Digital</option>
+    <option>Text</option>
+  </select>
+
+  <label><input type="checkbox" name="enabled" checked> Enabled</label>
+
+  <button>Add</button>
+</form>
+
+<form id="set" aria-label="Write setpoint">
+  <label for="setpoint">Setpoint</label>
+  <input id="setpoint" name="value" inputmode="decimal" size="12">
+
+  <button>Set</button>
+</form>
+
+<!-- Why the application turned something down. -->
+<p id="message" role="alert"></p>
+
+<!-- The page's own dialog: one item's properties, as the window shows them. -->
+<dialog id="properties" aria-labelledby="properties-title">
+  <h2 id="properties-title">Properties</h2>
+
+  <table aria-label="Properties">
+    <tbody id="property-rows"></tbody>
+  </table>
+
+  <form method="dialog"><button>Close</button></form>
+</dialog>
+
+<script>
+  const element = id => document.getElementById(id);
+
+  // What is drawn now. The rows are drawn again only when the items have changed, so that
+  // an element stays the same element while nothing happens to it.
+  let itemsShown = null;
+  let setpointShown = null;
+
+  function cell(text) {
+    const made = document.createElement('td');
+    made.textContent = text;
+
+    return made;
+  }
+
+  function button(caption, action) {
+    const made = document.createElement('button');
+    made.type = 'button';
+    made.textContent = caption;
+    made.addEventListener('click', action);
+
+    return made;
+  }
+
+  function row(item) {
+    const actions = document.createElement('td');
+    actions.append(button('Properties', () => showProperties(item)), ' ', button('Delete', () => remove(item)));
+
+    const made = document.createElement('tr');
+    made.setAttribute('aria-label', item.name);
+    made.append(cell(item.name), cell(item.type), cell(item.value), actions);
+
+    return made;
+  }
+
+  function show(state) {
+    const items = JSON.stringify(state.items);
+
+    if (items !== itemsShown) {
+      itemsShown = items;
+      element('rows').replaceChildren(...state.items.map(row));
+    }
+
+    // Written into the field only when it changes, so that what a person is typing stays.
+    const setpoint = String(state.setpoint);
+
+    if (setpoint !== setpointShown) {
+      setpointShown = setpoint;
+      element('setpoint').value = setpoint;
+    }
+
+    element('valve').textContent = state.valve;
+  }
+
+  // Sends a change to the application and shows what it holds afterwards, or why it refused.
+  async function send(path, fields) {
+    let response;
+
+    try {
+      response = await fetch(path, {method: 'POST', body: new URLSearchParams(fields)});
+    } catch (error) {
+      element('message').textContent = 'The application did not answer';
+
+      return false;
+    }
+
+    if (!response.ok) {
+      element('message').textContent = await response.text();
+
+      return false;
+    }
+
+    element('message').textContent = '';
+    show(await response.json());
+
+    return true;
+  }
+
+  // The browser's own dialog asks first.
+  function remove(item) {
+    if (confirm('Delete ' + item.name + '?')) {
+      send('items/delete', {id: item.id});
+    }
+  }
+
+  // The key Enabled appears twice, once for the item and once for its alarm, as in the window.
+  function showProperties(item) {
+    const properties = [
+      ['Id', item.id],
+      ['Name', item.name],
+      ['Type', item.type],
+      ['Value', item.value],
+      ['Enabled', String(item.enabled)],
+      ['Alarm', ''],
+      ['Enabled', String(item.alarm.enabled)],
+      ['Limit', item.alarm.limit],
+    ];
+
+    element('property-rows').replaceChildren(...properties.map(([key, value]) => {
+      const made = document.createElement('tr');
+      made.append(cell(key), cell(value));
+
+      return made;
+    }));
+
+    element('properties').showModal();
+  }
+
+  element('new-item').addEventListener('submit', async event => {
+    event.preventDefault();
+
+    if (await send('items', new FormData(event.target))) {
+      event.target.reset();
+    }
+  });
+
+  element('set').addEventListener('submit', event => {
+    event.preventDefault();
+
+    send('setpoint', {value: element('setpoint').value});
+  });
+
+  // The application tells the page of every change, and of the clock, over one connection
+  // that stays open. The page asks for nothing again.
+  const events = new EventSource('events');
+
+  events.addEventListener('state', event => show(JSON.parse(event.data)));
+
+  events.addEventListener('clock', event => {
+    element('clock').textContent = event.data;
+  });
+</script>
+
+<!--gestures-->
+<section id="gestures" aria-label="Gestures">
+  <h2>Gestures</h2>
+
+  <!-- A context menu: a right click on the target brings up a menu of the page's own. -->
+  <div id="menu-target" tabindex="0" aria-label="Menu target">Right-click here</div>
+  <ul id="context-menu" role="menu" aria-label="Target menu" hidden>
+    <li role="menuitem" tabindex="-1">Mark</li>
+    <li role="menuitem" tabindex="-1">Clear</li>
+  </ul>
+
+  <!-- A click that means something else with a key held. -->
+  <button id="pick" type="button" aria-label="Pick">Pick</button>
+
+  <!-- Something to drag, and somewhere to drop it. -->
+  <div id="chip" draggable="true" aria-label="Part Pump">Pump</div>
+  <div id="bin" aria-label="Bin">Drop a part here</div>
+
+  <!-- A container that scrolls: a hundred rows, of which a few show. -->
+  <div id="scroller" tabindex="0" aria-label="Rows"></div>
+</section>
+
+<style>
+  #gestures > div, #gestures > button { margin: 0.5rem 0; }
+  #menu-target, #bin, #chip { border: 1px solid; padding: 0.5rem; width: 12rem; }
+  #chip { cursor: grab; width: 4rem; }
+  #context-menu { position: absolute; margin: 0; padding: 0.25rem; list-style: none; border: 1px solid; background: Canvas; }
+  #context-menu li { padding: 0.25rem 0.75rem; cursor: default; }
+  #scroller { height: 6rem; width: 12rem; overflow: auto; border: 1px solid; }
+  #scroller div { height: 1.5rem; }
+</style>
+
+<script>
+  // What was done is told to the application, which writes it into its file.
+  const note = (kind, what, where) => send('gesture', {kind, what, where});
+
+  // The context menu.
+  const menu = element('context-menu');
+
+  element('menu-target').addEventListener('contextmenu', event => {
+    event.preventDefault();
+
+    menu.style.left = event.pageX + 'px';
+    menu.style.top = event.pageY + 'px';
+    menu.hidden = false;
+  });
+
+  menu.addEventListener('click', event => {
+    if (event.target.getAttribute('role') === 'menuitem') {
+      note('context-menu', event.target.textContent, 'Menu target');
+    }
+
+    menu.hidden = true;
+  });
+
+  document.addEventListener('click', event => {
+    if (!menu.contains(event.target)) {
+      menu.hidden = true;
+    }
+  });
+
+  // The click with a key held: which keys, in a fixed order, or none.
+  element('pick').addEventListener('click', event => {
+    const held = [['shift', event.shiftKey], ['ctrl', event.ctrlKey], ['alt', event.altKey], ['meta', event.metaKey]]
+      .filter(key => key[1])
+      .map(key => key[0]);
+
+    note('click', held.length ? held.join('+') : 'plain', 'Pick');
+  });
+
+  // The drag: the part is carried as text, and the bin takes text.
+  element('chip').addEventListener('dragstart', event => {
+    event.dataTransfer.setData('text/plain', event.target.textContent);
+    event.dataTransfer.effectAllowed = 'copy';
+  });
+
+  element('bin').addEventListener('dragover', event => event.preventDefault());
+
+  element('bin').addEventListener('drop', event => {
+    event.preventDefault();
+
+    note('drop', event.dataTransfer.getData('text/plain'), 'Bin');
+  });
+
+  // The scroll: told once the scrolling has stopped, with the row that is at the top.
+  const scroller = element('scroller');
+
+  for (let row = 1; row <= 100; row++) {
+    const line = document.createElement('div');
+
+    line.textContent = 'Row ' + row;
+    scroller.append(line);
+  }
+
+  let scrolled = null;
+
+  scroller.addEventListener('scroll', () => {
+    clearTimeout(scrolled);
+
+    scrolled = setTimeout(() => {
+      const top = Math.floor(scroller.scrollTop / scroller.firstElementChild.offsetHeight) + 1;
+
+      note('scroll', 'Row ' + top, 'Rows');
+    }, 250);
+  });
+</script>
+<!--end gestures-->
+
+</body>
+</html>

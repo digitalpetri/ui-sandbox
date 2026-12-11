@@ -1,0 +1,540 @@
+#!/usr/bin/env python3
+"""Usage: tools/init-test
+
+Tests `bin/ui init` without Docker or network access.
+"""
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+UI = os.path.join(ROOT, "bin", "ui")
+
+# Earlier wrapper draft (without `unset CDPATH`) whose hash init.py recognizes for auto-upgrade.
+LEGACY_UI_MCP_WRAPPER = (
+    "#!/usr/bin/env bash\n"
+    "# Runs ui-sandbox's ui-mcp at the version mise.toml pins, in this worktree. Written by `ui init`.\n"
+    "set -euo pipefail\n"
+    'root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"\n'
+    'command -v mise > /dev/null || { echo "tools/ui-mcp needs mise: https://mise.jdx.dev/installing-mise.html" >&2; exit 127; }\n'
+    'unset "${!__MISE_@}"\n'
+    'exec mise -C "$root" exec -- ui-mcp "$@"\n'
+)
+
+# Use sys.executable (resolved) in the fake mise shebang rather than `env python3`, because
+# `python3` on PATH may itself be a mise shim that re-injects __MISE_SHIM into the script.
+FAKE_MISE_BODY = """
+import json, os, re, sys
+
+TOOL = "github:digitalpetri/ui-sandbox"
+args = sys.argv[1:]
+log_path = os.environ.get("FAKE_MISE_LOG")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"args": args, "mise_env": [k for k in os.environ if k.startswith("__MISE_")]}) + "\\n")
+
+cwd = os.getcwd()
+if "-C" in args:
+    idx = args.index("-C")
+    cwd = args[idx + 1]
+    args = args[:idx] + args[idx + 2:]
+
+def find_pin(directory):
+    for rel in (".mise.toml", "mise.toml"):
+        path = os.path.join(directory, rel)
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        m = re.search(r'"github:digitalpetri/ui-sandbox"\\s*=\\s*"([^"]+)"', text)
+        if m:
+            return path, m.group(1)
+        m = re.search(r'\\[tools\\."github:digitalpetri/ui-sandbox"\\][^\\[]*version\\s*=\\s*"([^"]+)"', text, re.S)
+        if m:
+            return path, m.group(1)
+    return None, None
+
+if args[:1] == ["ls"] and "--json" in args:
+    path, ver = find_pin(cwd)
+    if path is None:
+        print("{}")
+    else:
+        print(json.dumps({
+            TOOL: [{
+                "version": ver,
+                "requested_version": ver,
+                "source": {"type": "mise.toml", "path": os.path.realpath(path)},
+            }]
+        }))
+    sys.exit(0)
+
+if args[:1] == ["use"]:
+    target = os.path.join(cwd, "mise.toml")
+    if "--path" in args:
+        pidx = args.index("--path")
+        target = args[pidx + 1]
+    spec = args[-1]
+    tool, _, ver = spec.rpartition("@")
+    existing = ""
+    if os.path.isfile(target):
+        with open(target, encoding="utf-8") as handle:
+            existing = handle.read()
+    if "[tools]" not in existing:
+        existing = existing + ("[tools]\\n" if not existing or existing.endswith("\\n") else "\\n[tools]\\n")
+    with open(target, "w", encoding="utf-8") as handle:
+        handle.write(existing.rstrip("\\n") + f'\\n"{tool}" = "{ver}"\\n')
+    sys.exit(0)
+
+if args[:1] == ["lock"]:
+    if os.environ.get("FAKE_MISE_FAIL_LOCK") == "1":
+        print("mise ERROR offline", file=sys.stderr)
+        sys.exit(1)
+    _, ver = find_pin(cwd)
+    ver = ver or "0.2.0"
+    with open(os.path.join(cwd, "mise.lock"), "w", encoding="utf-8") as handle:
+        handle.write(
+            "lockfile_version = 5\\n\\n"
+            '[[tools."github:digitalpetri/ui-sandbox"]]\\n'
+            f'version = "{ver}"\\n'
+        )
+    sys.exit(0)
+
+sys.exit(0)
+"""
+
+
+def init_git(directory):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run(["git", "init", "--quiet", directory], check=True, env=env)
+
+
+def copy_release_home(destination, version="0.2.0"):
+    os.makedirs(os.path.join(destination, "bin"), exist_ok=True)
+    os.makedirs(os.path.join(destination, "lib", "ui-sandbox"), exist_ok=True)
+    shutil.copy(UI, os.path.join(destination, "bin", "ui"))
+    shutil.copy(
+        os.path.join(ROOT, "lib", "ui-sandbox", "config.py"),
+        os.path.join(destination, "lib", "ui-sandbox", "config.py"),
+    )
+    shutil.copy(
+        os.path.join(ROOT, "lib", "ui-sandbox", "init.py"),
+        os.path.join(destination, "lib", "ui-sandbox", "init.py"),
+    )
+    shutil.copytree(
+        os.path.join(ROOT, "lib", "ui-sandbox", "templates"),
+        os.path.join(destination, "lib", "ui-sandbox", "templates"),
+    )
+    shutil.copytree(os.path.join(ROOT, "images"), os.path.join(destination, "images"))
+    with open(os.path.join(destination, "lib", "ui-sandbox", "VERSION"), "w", encoding="utf-8") as handle:
+        handle.write(version + "\n")
+    return os.path.join(destination, "bin", "ui")
+
+
+def read_bytes(path):
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+def read_text(path):
+    with open(path, encoding="utf-8", newline="") as handle:
+        return handle.read()
+
+
+def run_init(ui_path, args, cwd, extra_env=None, umask_val=None):
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("GIT_") and k != "UI_SANDBOX_CALLER_DIR"
+    }
+    if extra_env:
+        env.update(extra_env)
+    kwargs = {}
+    if umask_val is not None:
+        kwargs["umask"] = umask_val
+    return subprocess.run(
+        [ui_path, "init", *args],
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        **kwargs,
+    )
+
+
+class InitTest(unittest.TestCase):
+    def test_examples_use_only_the_first_recipes_capabilities(self):
+        # The first app may be display-only and require a different image. A later
+        # Swing app's build and idle tool must not leak into its launch instructions.
+        with tempfile.TemporaryDirectory() as project:
+            init_git(project)
+            with open(os.path.join(project, ".gitignore"), "w", encoding="utf-8") as handle:
+                handle.write("build/ui/\n")
+            apps = {
+                "clock": {"command": ["xclock"], "image": "extras"},
+                "editor": {"command": ["java"], "java": "17", "build": "build-editor", "idleTool": "editor_idle"},
+            }
+            config = {"name": "example", "image": "java-17", "apps": apps, "images": {"extras": {"directory": "image"}}}
+
+            def instructions():
+                with open(os.path.join(project, "ui-sandbox.json"), "w", encoding="utf-8") as handle:
+                    json.dump(config, handle)
+                ran = run_init(UI, ["--no-mise"], cwd=project)
+                self.assertEqual(0, ran.returncode, ran.stderr)
+                agents = read_text(os.path.join(project, "AGENTS.md"))
+                commands = agents.split("```bash\n")[1].split("```")[0]
+                self.assertNotIn("<", commands)
+                return ran.stdout, commands
+
+            hints, commands = instructions()
+            self.assertNotIn("build-editor", hints)
+            self.assertIn("tools/ui up --image extras", hints)
+            self.assertIn("tools/ui up --image extras\ntools/ui app start clock\ntools/ui windows", commands)
+            self.assertNotIn("tools/ui observe", commands)
+            self.assertNotIn("tools/ui idle", commands)
+
+            del apps["clock"]
+            # Every Java image already provides the desktop. Starting a bare desktop
+            # here would drop the JDK needed by the editor.
+            apps["editor"]["image"] = "desktop"
+            _, commands = instructions()
+            self.assertIn("tools/ui up\ntools/ui app start editor", commands)
+            self.assertIn("tools/ui idle editor\ntools/ui observe", commands)
+
+            apps.clear()
+            _, commands = instructions()
+            self.assertNotIn("app start", commands)
+            self.assertNotIn("tools/ui observe", commands)
+
+    def test_second_run_changes_nothing_check_passes_and_preserves_other_mcp_servers_and_hand_edited_wrappers(self):
+        # `ui init` is re-run on updates and checked in CI. A second run must be a no-op and
+        # `--check` must pass; existing `.mcp.json` servers and restrictive mode (`0600`) must be
+        # preserved; hand-edited wrappers must stay unless `--force` is given; earlier known
+        # wrapper templates must upgrade automatically; `AGENTS.md` bytes outside the markers
+        # (including CRLF line endings and trailing blank lines) must stay verbatim; existing mise
+        # pins in any TOML form must survive; and missing/failed `mise.lock` must fail `--check`
+        # and `init` until repaired on rerun.
+        with tempfile.TemporaryDirectory() as scratch:
+            release_ui = copy_release_home(os.path.join(scratch, "release"), version="0.2.0")
+
+            fake_bin = os.path.join(scratch, "fake-bin")
+            os.makedirs(fake_bin)
+            os.symlink(os.path.realpath(sys.executable), os.path.join(fake_bin, "python3"))
+            mise_path = os.path.join(fake_bin, "mise")
+            with open(mise_path, "w", encoding="utf-8") as handle:
+                handle.write(f"#!{os.path.realpath(sys.executable)}\n" + FAKE_MISE_BODY)
+            os.chmod(mise_path, 0o755)
+            mise_log = os.path.join(scratch, "mise.jsonl")
+
+            project = os.path.realpath(os.path.join(scratch, "My_Project"))
+            os.makedirs(os.path.join(project, "tools"))
+            init_git(project)
+
+            with open(os.path.join(project, ".gitignore"), "w", encoding="utf-8") as handle:
+                handle.write("build/ui/\n")
+
+            with open(os.path.join(project, ".mise.toml"), "w", encoding="utf-8") as handle:
+                handle.write('[tools]\njava = "temurin-17.0.21+9"\n')
+
+            hand_wrapper = "#!/usr/bin/env bash\n# Custom hand-edited wrapper.\nexec echo custom\n"
+            with open(os.path.join(project, "tools", "ui"), "w", encoding="utf-8") as handle:
+                handle.write(hand_wrapper)
+            os.chmod(os.path.join(project, "tools", "ui"), 0o755)
+
+            with open(os.path.join(project, "tools", "ui-mcp"), "w", encoding="utf-8") as handle:
+                handle.write(LEGACY_UI_MCP_WRAPPER)
+            os.chmod(os.path.join(project, "tools", "ui-mcp"), 0o755)
+
+            mcp_path = os.path.join(project, ".mcp.json")
+            with open(mcp_path, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "mcpServers": {
+                            "docs": {"command": "docs-mcp", "args": ["--stdio"]},
+                        }
+                    },
+                    handle,
+                    indent=2,
+                )
+            os.chmod(mcp_path, 0o600)
+
+            agents_prefix = b"# My Project\r\n\r\nCustom guidance above.\r\n\r\n\r\n"
+            agents_path = os.path.join(project, "AGENTS.md")
+            with open(agents_path, "wb") as handle:
+                handle.write(agents_prefix)
+
+            extra_env = {
+                "PATH": fake_bin + os.pathsep + os.environ.get("PATH", ""),
+                "FAKE_MISE_LOG": mise_log,
+                "__MISE_SHIM": "1",
+            }
+
+            # 1. First run creates ui-sandbox.json, starter Dockerfile, pins .mise.toml + lock,
+            #    keeps hand-edited tools/ui, upgrades legacy tools/ui-mcp, merges .mcp.json
+            #    preserving its 0600 mode, and appends the AGENTS.md section keeping exact prefix bytes.
+            ran1 = run_init(
+                release_ui,
+                [
+                    "--app",
+                    "demo",
+                    "--java",
+                    "17",
+                    "--image",
+                    "sandbox/image",
+                    "--build",
+                    "./gradlew jar",
+                    "--fresh-dir",
+                    "DEMO_DATA_DIR",
+                    "--idle-tool",
+                    "demo_idle",
+                    "--description",
+                    "Demo Swing app",
+                    "--",
+                    "java",
+                    "-jar",
+                    "build/libs/demo.jar",
+                ],
+                cwd=project,
+                extra_env=extra_env,
+            )
+            self.assertEqual(0, ran1.returncode, ran1.stdout + ran1.stderr)
+            self.assertIn("wrote ui-sandbox.json", ran1.stdout)
+            self.assertIn("wrote sandbox/image/Dockerfile", ran1.stdout)
+            self.assertIn("wrote .mise.toml", ran1.stdout)
+            self.assertIn("wrote mise.lock", ran1.stdout)
+            self.assertIn("kept tools/ui", ran1.stdout)
+            self.assertIn("wrote tools/ui-mcp", ran1.stdout)
+            self.assertIn("wrote .mcp.json", ran1.stdout)
+            self.assertIn("wrote AGENTS.md", ran1.stdout)
+            self.assertIn("tools/ui was edited by hand", ran1.stderr)
+            self.assertIn("CLAUDE.md", ran1.stdout)
+
+            # Generated ui-sandbox.json and Dockerfile pass `config check`.
+            ran_cfg = subprocess.run(
+                [release_ui, "config", "check"],
+                cwd=project,
+                capture_output=True,
+                text=True,
+                env={**os.environ, **extra_env},
+                check=False,
+            )
+            self.assertEqual(0, ran_cfg.returncode, ran_cfg.stdout + ran_cfg.stderr)
+
+            # Existing .mise.toml was pinned in place (no duplicate mise.toml), with __MISE_* stripped.
+            self.assertFalse(os.path.exists(os.path.join(project, "mise.toml")))
+            self.assertIn('"github:digitalpetri/ui-sandbox" = "0.2.0"', read_text(os.path.join(project, ".mise.toml")))
+            with open(mise_log, encoding="utf-8") as handle:
+                mise_calls = [json.loads(line) for line in handle if line.strip()]
+            verbs = [c["args"][2] if c["args"][:1] == ["-C"] else c["args"][0] for c in mise_calls]
+            self.assertEqual(["ls", "use", "lock"], verbs)
+            for call in mise_calls:
+                self.assertEqual([], call["mise_env"])
+
+            # Hand-edited tools/ui stayed untouched; legacy tools/ui-mcp upgraded with mode 0755.
+            self.assertEqual(hand_wrapper, read_text(os.path.join(project, "tools", "ui")))
+            self.assertIn("unset CDPATH", read_text(os.path.join(project, "tools", "ui-mcp")))
+            self.assertEqual(0o755, stat.S_IMODE(os.stat(os.path.join(project, "tools", "ui-mcp")).st_mode))
+
+            # .mcp.json kept `docs` first, added `ui`, and preserved mode 0600.
+            self.assertEqual(0o600, stat.S_IMODE(os.stat(mcp_path).st_mode))
+            mcp_data = json.loads(read_text(mcp_path))
+            self.assertEqual(["docs", "ui"], list(mcp_data["mcpServers"].keys()))
+            self.assertEqual({"command": "tools/ui-mcp", "args": ["--worktree", "."]}, mcp_data["mcpServers"]["ui"])
+
+            # AGENTS.md preserved exact CRLF prefix + trailing blank lines.
+            self.assertTrue(read_bytes(agents_path).startswith(agents_prefix))
+
+            # Snapshot every managed file before the second run.
+            tracked_paths = (
+                "ui-sandbox.json",
+                "sandbox/image/Dockerfile",
+                ".mise.toml",
+                "mise.lock",
+                "tools/ui",
+                "tools/ui-mcp",
+                ".mcp.json",
+                "AGENTS.md",
+            )
+            before_run2 = {rel: read_bytes(os.path.join(project, rel)) for rel in tracked_paths}
+
+            # 2. Second run changes nothing and does not call mise use or lock.
+            ran2 = run_init(release_ui, [], cwd=project, extra_env=extra_env)
+            self.assertEqual(0, ran2.returncode, ran2.stdout + ran2.stderr)
+            self.assertNotIn("wrote ", ran2.stdout)
+            after_run2 = {rel: read_bytes(os.path.join(project, rel)) for rel in tracked_paths}
+            self.assertEqual(before_run2, after_run2)
+
+            # 3. `--check` passes cleanly on the up-to-date project (even with hand-edited tools/ui).
+            ran_check = run_init(release_ui, ["--check"], cwd=project, extra_env=extra_env)
+            self.assertEqual(0, ran_check.returncode, ran_check.stdout + ran_check.stderr)
+
+            # 4. Table-form pin in .mise.toml is recognized and kept; removing mise.lock fails
+            #    `--check` naming only `mise.lock`; failed lock exits non-zero; rerun repairs lock.
+            table_pin = '[tools."github:digitalpetri/ui-sandbox"]\nversion = "0.1.0"\n'
+            with open(os.path.join(project, ".mise.toml"), "w", encoding="utf-8") as handle:
+                handle.write(table_pin)
+            os.remove(os.path.join(project, "mise.lock"))
+
+            ran_lock_check = run_init(release_ui, ["--check"], cwd=project, extra_env=extra_env)
+            self.assertEqual(1, ran_lock_check.returncode)
+            self.assertEqual(["would change mise.lock"], ran_lock_check.stdout.strip().splitlines())
+
+            ran_lock_fail = run_init(
+                release_ui, [], cwd=project, extra_env={**extra_env, "FAKE_MISE_FAIL_LOCK": "1"}
+            )
+            self.assertNotEqual(0, ran_lock_fail.returncode)
+            self.assertIn("mise lock failed", ran_lock_fail.stderr)
+            self.assertEqual(table_pin, read_text(os.path.join(project, ".mise.toml")))
+
+            ran_lock_repair = run_init(release_ui, [], cwd=project, extra_env=extra_env)
+            self.assertEqual(0, ran_lock_repair.returncode, ran_lock_repair.stdout + ran_lock_repair.stderr)
+            self.assertEqual(table_pin, read_text(os.path.join(project, ".mise.toml")))
+            self.assertTrue(os.path.isfile(os.path.join(project, "mise.lock")))
+            self.assertEqual(0, run_init(release_ui, ["--check"], cwd=project, extra_env=extra_env).returncode)
+
+            # 5. Passing --app / --java / --image when ui-sandbox.json exists fails clearly.
+            ran_dup = run_init(
+                release_ui,
+                ["--app", "other", "--", "true"],
+                cwd=project,
+                extra_env=extra_env,
+            )
+            self.assertNotEqual(0, ran_dup.returncode)
+            self.assertIn("ui-sandbox.json exists: edit it", ran_dup.stderr)
+
+            # 6. Refreshing AGENTS.md preserves exact CRLF prefix and footer bytes outside markers.
+            agents_footer = b"\r\nCustom footer below.\r\n"
+            with open(agents_path, "ab") as handle:
+                handle.write(agents_footer)
+            cfg_data = json.loads(read_text(os.path.join(project, "ui-sandbox.json")))
+            cfg_data["notes"] = ["Main frame is named appFrame."]
+            with open(os.path.join(project, "ui-sandbox.json"), "w", encoding="utf-8") as handle:
+                json.dump(cfg_data, handle, indent=2)
+
+            agents_before_check = read_bytes(agents_path)
+            ran_stale = run_init(release_ui, ["--check"], cwd=project, extra_env=extra_env)
+            self.assertEqual(1, ran_stale.returncode, ran_stale.stdout + ran_stale.stderr)
+            self.assertIn("AGENTS.md", ran_stale.stdout)
+            self.assertEqual(agents_before_check, read_bytes(agents_path))
+
+            ran_refresh = run_init(release_ui, [], cwd=project, extra_env=extra_env)
+            self.assertEqual(0, ran_refresh.returncode, ran_refresh.stdout + ran_refresh.stderr)
+            agents_after = read_bytes(agents_path)
+            self.assertTrue(agents_after.startswith(agents_prefix))
+            self.assertTrue(agents_after.endswith(agents_footer))
+            self.assertIn(b"Main frame is named appFrame.", agents_after)
+
+            # 7. Differing `.mcp.json` ui entry is kept without `--force`; `--force` replaces both
+            #    the hand-edited wrapper and `.mcp.json`'s ui entry while keeping `docs` and mode 0600.
+            mcp_data["mcpServers"]["ui"] = {"command": "/custom/ui-mcp"}
+            with open(mcp_path, "w", encoding="utf-8") as handle:
+                json.dump(mcp_data, handle, indent=2)
+            os.chmod(mcp_path, 0o600)
+
+            ran_keep_mcp = run_init(release_ui, [], cwd=project, extra_env=extra_env)
+            self.assertEqual(0, ran_keep_mcp.returncode)
+            self.assertIn("kept .mcp.json", ran_keep_mcp.stdout)
+            self.assertEqual("/custom/ui-mcp", json.loads(read_text(mcp_path))["mcpServers"]["ui"]["command"])
+
+            ran_force = run_init(release_ui, ["--force"], cwd=project, extra_env=extra_env)
+            self.assertEqual(0, ran_force.returncode, ran_force.stdout + ran_force.stderr)
+            self.assertIn("Written by `ui init`", read_text(os.path.join(project, "tools", "ui")))
+            self.assertEqual(0o600, stat.S_IMODE(os.stat(mcp_path).st_mode))
+            forced_mcp = json.loads(read_text(mcp_path))
+            self.assertEqual(["docs", "ui"], list(forced_mcp["mcpServers"].keys()))
+            self.assertEqual({"command": "tools/ui-mcp", "args": ["--worktree", "."]}, forced_mcp["mcpServers"]["ui"])
+
+    def test_preflight_refuses_unignored_build_ui_and_symlinks_without_partial_writes_and_honors_umask(self):
+        # `ui init` must preflight before writing anything: an unignored `build/ui/` warns and
+        # writes nothing, a symlinked target (Dockerfile or mise.lock) fails without leaving
+        # a partial `ui-sandbox.json` so fixing the path and rerunning the same command succeeds,
+        # new `.mcp.json` files honor the caller's umask, `--no-mise` skips mise/wrappers, and a
+        # checkout run skips pinning.
+        with tempfile.TemporaryDirectory() as scratch:
+            # 1. Unignored build/ui/ warns and writes nothing; adding .gitignore lets the same run succeed.
+            project = os.path.realpath(os.path.join(scratch, "plain-proj"))
+            os.makedirs(project)
+            init_git(project)
+
+            cmd = ["--no-mise", "--app", "viewer", "--", "xclock"]
+            ran_unignored = run_init(UI, cmd, cwd=project)
+            self.assertNotEqual(0, ran_unignored.returncode)
+            self.assertIn("git does not ignore build/ui/", ran_unignored.stderr)
+            self.assertFalse(os.path.exists(os.path.join(project, "ui-sandbox.json")))
+            self.assertFalse(os.path.exists(os.path.join(project, ".mcp.json")))
+            self.assertFalse(os.path.exists(os.path.join(project, "AGENTS.md")))
+            self.assertFalse(os.path.exists(os.path.join(project, ".gitignore")))
+
+            with open(os.path.join(project, ".gitignore"), "w", encoding="utf-8") as handle:
+                handle.write("build/ui/\n")
+
+            ran_ok = run_init(UI, cmd, cwd=project, umask_val=0o077)
+            self.assertEqual(0, ran_ok.returncode, ran_ok.stdout + ran_ok.stderr)
+            self.assertTrue(os.path.isfile(os.path.join(project, "ui-sandbox.json")))
+            self.assertEqual(0o600, stat.S_IMODE(os.stat(os.path.join(project, ".mcp.json")).st_mode))
+            self.assertFalse(os.path.exists(os.path.join(project, "mise.toml")))
+            self.assertFalse(os.path.exists(os.path.join(project, "mise.lock")))
+            self.assertFalse(os.path.exists(os.path.join(project, "tools", "ui")))
+            self.assertFalse(os.path.exists(os.path.join(project, "tools", "ui-mcp")))
+
+            # 2. Symlink at --image Dockerfile refuses before creating ui-sandbox.json; retry succeeds.
+            sym_proj = os.path.realpath(os.path.join(scratch, "sym-proj"))
+            os.makedirs(os.path.join(sym_proj, "image"))
+            init_git(sym_proj)
+            with open(os.path.join(sym_proj, ".gitignore"), "w", encoding="utf-8") as handle:
+                handle.write("build/ui/\n")
+            existing = os.path.join(sym_proj, "existing")
+            with open(existing, "w", encoding="utf-8") as handle:
+                handle.write("keep me\n")
+            os.symlink(existing, os.path.join(sym_proj, "image", "Dockerfile"))
+
+            img_cmd = ["--no-mise", "--image", "image"]
+            ran_sym = run_init(UI, img_cmd, cwd=sym_proj)
+            self.assertNotEqual(0, ran_sym.returncode)
+            self.assertIn("symbolic link", ran_sym.stderr)
+            self.assertFalse(os.path.exists(os.path.join(sym_proj, "ui-sandbox.json")))
+            self.assertEqual("keep me\n", read_text(existing))
+
+            os.unlink(os.path.join(sym_proj, "image", "Dockerfile"))
+            ran_retry = run_init(UI, img_cmd, cwd=sym_proj)
+            self.assertEqual(0, ran_retry.returncode, ran_retry.stdout + ran_retry.stderr)
+            self.assertTrue(os.path.isfile(os.path.join(sym_proj, "ui-sandbox.json")))
+            self.assertTrue(os.path.isfile(os.path.join(sym_proj, "image", "Dockerfile")))
+
+            # 3. Symlink at mise.lock is caught during preflight before writing anything.
+            release_ui = copy_release_home(os.path.join(scratch, "release-lock"), version="0.2.0")
+            lock_proj = os.path.realpath(os.path.join(scratch, "lock-sym"))
+            os.makedirs(lock_proj)
+            init_git(lock_proj)
+            with open(os.path.join(lock_proj, ".gitignore"), "w", encoding="utf-8") as handle:
+                handle.write("build/ui/\n")
+            os.symlink(existing, os.path.join(lock_proj, "mise.lock"))
+            ran_lock_sym = run_init(release_ui, [], cwd=lock_proj)
+            self.assertNotEqual(0, ran_lock_sym.returncode)
+            self.assertIn("mise.lock", ran_lock_sym.stderr)
+            self.assertIn("symbolic link", ran_lock_sym.stderr)
+            self.assertFalse(os.path.exists(os.path.join(lock_proj, "ui-sandbox.json")))
+
+            # 4. Running from checkout without --no-mise writes wrappers and skips mise pin.
+            project2 = os.path.realpath(os.path.join(scratch, "checkout-proj"))
+            os.makedirs(project2)
+            init_git(project2)
+            with open(os.path.join(project2, ".gitignore"), "w", encoding="utf-8") as handle:
+                handle.write("build/ui/\n")
+            ran2 = run_init(UI, [], cwd=project2)
+            self.assertEqual(0, ran2.returncode, ran2.stdout + ran2.stderr)
+            self.assertIn("running from a checkout", ran2.stdout)
+            self.assertFalse(os.path.exists(os.path.join(project2, "mise.toml")))
+            self.assertTrue(os.path.isfile(os.path.join(project2, "tools", "ui")))
+            self.assertTrue(os.path.isfile(os.path.join(project2, "tools", "ui-mcp")))
+
+
+if __name__ == "__main__":
+    unittest.main()

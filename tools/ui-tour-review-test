@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Verify the offline review generator without Docker or Gradle."""
+
+import base64
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+GENERATOR = Path(__file__).with_name("ui-tour-review").resolve()
+PIXEL = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5h0AAAAASUVORK5CYII="
+)
+HIGH_DPI_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAGCAAAAADBUmCpAAAAC0lEQVR4nGNgwAcAAB4AAfb96ZYAAAAASUVORK5CYII="
+
+
+def capture(directory, name, caption, *, scale=None):
+    metadata = {"caption": caption}
+    png = PIXEL
+    if scale == 2:
+        metadata["scale"] = scale
+        png = base64.b64decode(HIGH_DPI_PNG)
+    (directory / f"{name}.png").write_bytes(png)
+    (directory / f"{name}.json").write_text(json.dumps(metadata), encoding="utf-8")
+
+
+class ReviewTest(unittest.TestCase):
+    def test_pairs_by_name_and_renders_captions_as_text(self):
+        # A changed inventory must retain the old stop for review. Captions can include
+        # quotes or markup from UI labels and must remain text even inside an attribute.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            before, after = root / "before", root / "after"
+            before.mkdir()
+            after.mkdir()
+            capture(before, "old", 'Name includes "quotes" & <tags>')
+            capture(before, "paired", "Before caption")
+            capture(after, "paired", "After caption")
+            capture(after, "new", "New state")
+            findings = root / "findings.json"
+            findings.write_text('{"paired": ["C3", "TT1"]}', encoding="utf-8")
+            page = root / "review.html"
+
+            subprocess.run(
+                [GENERATOR, before, after, page, "--findings", findings],
+                check=True, capture_output=True,
+            )
+
+            html = page.read_text(encoding="utf-8")
+            self.assertIn('id="old-title">old <small>Gone</small>', html)
+            self.assertIn('id="new-title">new <small>New</small>', html)
+            self.assertEqual(1, html.count('data-state="paired"'))
+            self.assertIn("Findings: C3, TT1", html)
+            self.assertIn("<strong>Before</strong> · Before caption", html)
+            self.assertIn("<strong>After</strong> · After caption", html)
+            self.assertIn('alt="Name includes &quot;quotes&quot; &amp; &lt;tags&gt;"', html)
+            self.assertEqual(4, html.count("data:image/png;base64,"))
+
+    def test_refuses_mixed_scales(self):
+        # Legacy captures have no scale metadata and must still count as 1x.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            before, after = root / "before", root / "after"
+            before.mkdir()
+            after.mkdir()
+            capture(before, "paired", "Before caption")
+            capture(after, "paired", "After caption", scale=2)
+            page = root / "review.html"
+
+            result = subprocess.run([GENERATOR, before, after, page], capture_output=True, text=True)
+
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn("different scales (before: 1x, after: 2x)", result.stderr)
+            self.assertFalse(page.exists())
+
+    def test_displays_2x_images_at_logical_size(self):
+        # The browser needs the original 4 × 6 PNG to draw the 2 × 3 CSS image sharply at 2x.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            before, after = root / "before", root / "after"
+            before.mkdir()
+            after.mkdir()
+            capture(before, "paired", "Before caption", scale=2)
+            capture(after, "paired", "After caption", scale=2)
+            page = root / "review.html"
+
+            subprocess.run([GENERATOR, before, after, page], check=True, capture_output=True)
+
+            html = page.read_text(encoding="utf-8")
+            image = f'width="2" height="3" src="data:image/png;base64,{HIGH_DPI_PNG}"'
+            self.assertEqual(2, html.count(image))
+
+
+if __name__ == "__main__":
+    unittest.main()

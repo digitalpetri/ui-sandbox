@@ -1,0 +1,12 @@
+build/
+.gradle/
+.kotlin/
+external/
+__pycache__/
+
+.idea/
+*.iml
+.vscode/
+
+.DS_Store
+*.log

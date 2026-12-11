@@ -1,0 +1,665 @@
+#!/usr/bin/env bash
+# Usage: sandbox-app start <name> [--java-home <dir>] [--agent <directory> | --no-agent]
+#                          [--plugins <directory>] [--fresh-dir <VAR>] [--fresh-file <file>]...
+#                          [--env <NAME>[=<value>]]... [--wait <seconds>] -- <command...>
+#        sandbox-app restart <name>
+#        sandbox-app stop <name> | --all
+#        sandbox-app status [<name>]
+#
+# Starts, stops and asks after the applications of the session, through app-start, app-stop
+# and app-status, and prints what they print. It adds two things to them.
+#
+# It remembers how an application was started: its command, the directory it was started
+# in, and the settings it was given. `restart` stops the application and starts it again
+# the same way, with whatever the command finds on disk by then: a rebuilt application is
+# one restart away.
+#
+# And it gives the Swing agent to an application, and to no other JVM in the container: the
+# image's own, in /opt/swing-agent, unless `--agent` names the directory of another, which
+# holds the agent's jar with swing-agent-plugin-api.jar beside it, or `--no-agent` says none.
+# The application's command is then started with:
+#
+#   JAVA_TOOL_OPTIONS         what it was, and -javaagent:<the agent's jar>
+#   SWING_AGENT_JAR           the agent's jar, for a command that passes -javaagent itself
+#   SWING_AGENT_OWN_DISPLAY   yes: the display is the application's own, so the agent may
+#                             send real input and take pictures of the display
+#   SWING_AGENT_PLUGIN_DIR    the directory `--plugins` names, if it names one
+#   SWING_AGENT_TOKEN         the container's own, which agent-call sends
+#
+# Every JVM the command starts takes JAVA_TOOL_OPTIONS up, so a launcher script needs no
+# change. `start` then waits, for 30 s unless --wait says, until the agent in the
+# application answers, and adds it to what it prints, as "agent", with the agent's jar as
+# "agentJar". An agent serves once its application shows a window. With --wait 0 it does
+# not wait.
+#
+# The wait ends sooner when the application ends, and when no process of it has opened the
+# agent's jar 10 s after the start, which is what a command that is not Java does. A JVM
+# that shows no window keeps it waiting to the end: --no-agent, or a short --wait, spares
+# that.
+#
+# With the image's agent, an agent that does not answer is no error, because every
+# application is given one: `start` prints "agent": null, and says why on stderr. With
+# --agent, which asks for an agent, it is an error.
+#
+#   --env   one more variable for the application: <NAME> (read from UI_SANDBOX_APP_ENV_<NAME>
+#           or <NAME> in the environment, keeping its value off command lines) or <NAME>=<value>.
+#           May be given more than once.
+#   --all   with stop: every application that is running.
+#
+# With no name, status prints a line for each application that was started.
+set -euo pipefail
+unset CDPATH
+
+source /usr/local/lib/desktop/common.sh
+source /opt/ui-sandbox/swing/lib/agents.sh
+
+help_if_asked "$@"
+
+usage="usage: sandbox-app start <name> [--java-home <dir>] [--agent <directory> | --no-agent] [--plugins <directory>] [--fresh-dir <VAR>] [--fresh-file <file>]... [--env <NAME>[=<value>]]... [--wait <seconds>] -- <command...> | restart <name> | stop <name> | stop --all | status [<name>]"
+
+# How each application was started: a directory for each, by its name.
+launches="$state_dir/launches"
+
+# The Swing agent mounted from the tool's home, which every application is given unless it is
+# told otherwise. `ui up` mounts it read-only here when present.
+image_agent=/opt/swing-agent
+
+# How long after its start an application may take to open the agent's jar, in seconds. A
+# JVM that takes the agent up opens it as it starts, a launcher script's JVM a moment later.
+agent_open_seconds=10
+
+# Prints the names of the applications that app-start began, running or not.
+started_apps() {
+  local state
+
+  for state in "$apps_state"/*/; do
+    state="${state%/}"
+
+    if [[ -s $state/pid ]]; then
+      echo "${state##*/}"
+    fi
+  done
+}
+
+# Prints a directory's path from the root. Ends the command if it is not one: a directory
+# on the host that is outside the repository is not in the container.
+directory_of() {
+  [[ -d $2 ]] || fail "$1: $2 is not a directory in the container, where only the repository is mounted"
+
+  (cd "$2" && pwd)
+}
+
+# Prints the agent's jar in a directory: swing-agent.jar, or the one jar there that is not
+# the plugin API's. Ends the command unless the directory holds both.
+agent_jar() {
+  local directory="$1" jar
+  local jars=()
+
+  if [[ -f $directory/swing-agent.jar ]]; then
+    jars=("$directory/swing-agent.jar")
+  else
+    for jar in "$directory"/*.jar; do
+      if [[ -f $jar && ${jar##*/} != swing-agent-plugin-api.jar ]]; then
+        jars+=("$jar")
+      fi
+    done
+  fi
+
+  ((${#jars[@]} == 1)) \
+    || fail "--agent: $directory holds ${#jars[@]} jars that could be the agent's, and one is wanted. Has the agent been built?"
+
+  [[ -f $directory/swing-agent-plugin-api.jar ]] \
+    || fail "--agent: $directory holds no swing-agent-plugin-api.jar, which belongs beside the agent's jar"
+
+  # JAVA_TOOL_OPTIONS is split at its spaces.
+  [[ ${jars[0]} != *[[:space:]]* ]] || fail "--agent: the path of the agent's jar holds a space: ${jars[0]}"
+
+  echo "${jars[0]}"
+}
+
+# Checks that a Java runtime directory exists, matches the container's Linux architecture
+# (where bin/java exists), and — when the Swing agent is enabled and a release file is
+# present — is Java 17 or later with java.instrument and jdk.httpserver. Prints the parsed
+# JAVA_VERSION (or empty) on stdout.
+check_java_runtime() {
+  local name="$1" java_home="$2" agent_kind="$3"
+  local running_img available="" d ver java_version="" modules="" feature missing=()
+
+  if [[ ! -d $java_home ]]; then
+    if [[ $java_home =~ ^/opt/java/([0-9]+)$ ]]; then
+      ver="${BASH_REMATCH[1]}"
+      running_img="$(cat /etc/desktop/image 2> /dev/null || echo unknown)"
+      for d in /opt/java/*; do
+        if [[ -d $d ]]; then
+          available="${available:+$available and }$d"
+        fi
+      done
+      if [[ -n $available ]]; then
+        fail "$name needs Java $ver at $java_home, and the sandbox runs $running_img, which has $available: put the image on java-$ver, or add Java $ver to it"
+      else
+        fail "$name needs Java $ver at $java_home, and the sandbox runs $running_img, which has no /opt/java: put the image on java-$ver, or add Java $ver to it"
+      fi
+    fi
+
+    fail "$name's Java at $java_home is not a directory in the container"
+  fi
+
+  # A jpackage runtime has no bin/java and skips the ELF check.
+  if [[ -f $java_home/bin/java ]]; then
+    python3 -I - "$java_home/bin/java" <<'PY' || exit 1
+import platform, struct, sys
+
+path = sys.argv[1]
+try:
+    with open(path, "rb") as handle:
+        hdr = handle.read(20)
+except OSError as exc:
+    print(f"sandbox-app: cannot read {path}: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+    print(f"sandbox-app: {path} is not a Linux executable", file=sys.stderr)
+    sys.exit(1)
+
+endian = "<" if hdr[5] == 1 else ">"
+machine = struct.unpack(endian + "H", hdr[18:20])[0]
+arch_names = {3: "x86", 40: "arm", 62: "x86-64", 183: "aarch64", 243: "riscv64"}
+elf_arch = arch_names.get(machine, f"machine-{machine}")
+host = platform.machine()
+host_norm = {"x86_64": "x86-64", "amd64": "x86-64", "arm64": "aarch64"}.get(host, host)
+
+if elf_arch != host_norm:
+    print(f"sandbox-app: {path} is built for {elf_arch}, and the sandbox runs on {host_norm}", file=sys.stderr)
+    sys.exit(1)
+PY
+  fi
+
+  if [[ -f $java_home/release ]]; then
+    local line key val
+    while IFS= read -r line || [[ -n $line ]]; do
+      line="${line%$'\r'}"
+      key="${line%%=*}"
+      val="${line#*=}"
+      val="${val#\"}"
+      val="${val%\"}"
+      case "$key" in
+        JAVA_VERSION) java_version="$val" ;;
+        MODULES) modules="$val" ;;
+      esac
+    done < "$java_home/release"
+
+    if [[ $agent_kind != none ]]; then
+      if [[ -n $java_version ]]; then
+        if [[ $java_version =~ ^([0-9]+) ]]; then
+          feature="${BASH_REMATCH[1]}"
+          if ((feature < 17)); then
+            fail "the Swing agent needs Java 17 or later, and $name's Java at $java_home is $java_version: set \"agent\": false, or name a newer Java"
+          fi
+        fi
+      fi
+
+      if [[ -n $modules ]]; then
+        if [[ " $modules " != *" java.instrument "* ]]; then
+          missing+=(java.instrument)
+        fi
+        if [[ " $modules " != *" jdk.httpserver "* ]]; then
+          missing+=(jdk.httpserver)
+        fi
+
+        if ((${#missing[@]} == 2)); then
+          fail "$name's Java at $java_home lacks java.instrument and jdk.httpserver, which the Swing agent needs: add them to jlink's --add-modules, or set \"agent\": false"
+        elif ((${#missing[@]} == 1)); then
+          fail "$name's Java at $java_home lacks ${missing[0]}, which the Swing agent needs: add it to jlink's --add-modules, or set \"agent\": false"
+        fi
+      fi
+    fi
+  fi
+
+  printf '%s\n' "$java_version"
+}
+
+# Succeeds when a process of an application has a file open: the agent's jar, which a JVM
+# that took the agent up keeps open for as long as it runs. The application is the process
+# group its command leads.
+opened_by_app() {
+  local group="$1" file="$2" process
+
+  for process in $(pgrep -g "$group"); do
+    if [[ -n $(find "/proc/$process/fd" -lname "$file" -print -quit 2> /dev/null) ]]; then
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+# Prints only the bytes written to <log_file> after byte offset <offset>, so startup
+# diagnostics never trigger on lines left behind in an append-only log by earlier launches.
+launch_log_since() {
+  local log_file="$1" offset="${2:-0}" size
+
+  [[ -r $log_file ]] || return 0
+  size="$(wc -c < "$log_file" | tr -d '[:space:]')"
+  if ((size < offset)); then
+    offset=0
+  fi
+  tail -c "+$((offset + 1))" "$log_file" 2> /dev/null || true
+}
+
+# Waits until an agent answers from a JVM of an application, and prints it. When none does,
+# it fails with a status that says why:
+#
+#   1   the application has ended
+#   2   no process of it opened the agent's jar within agent_open_seconds: it is no JVM that
+#       takes JAVA_TOOL_OPTIONS up
+#   3   no agent answered within the seconds given
+#   4   the agent declined because the runtime lacks jdk.httpserver
+#
+# An application is its command's process group, and the agent is in whichever JVM of it
+# shows a window: the command itself, or one a launcher script started.
+await_agent() {
+  local name="$1" jar="$2" deadline=$((SECONDS + $3)) opened_by=$((SECONDS + agent_open_seconds))
+  local log_offset="${4:-0}"
+  local pid agent group opened=false log="$out_dir/logs/$name.log"
+
+  pid="$(app_pid "$name")"
+
+  # A descriptor's link names its file the way the kernel resolves the path.
+  jar="$(realpath "$jar")"
+
+  while true; do
+    while read -r agent; do
+      group="$(ps -o pgid= -p "$(jq '.pid' <<< "$agent")" 2> /dev/null)" || continue
+
+      if [[ ${group// /} == "$pid" ]]; then
+        echo "$agent"
+        return 0
+      fi
+    done < <(agents)
+
+    if launch_log_since "$log" "$log_offset" | grep -Eq '\[?swing-agent\]? not started:.*jdk\.httpserver'; then
+      return 4
+    fi
+
+    app_running "$name" || return 1
+
+    if [[ $opened == false ]] && opened_by_app "$pid" "$jar"; then
+      opened=true
+    fi
+
+    [[ $opened == true ]] || ((SECONDS < opened_by)) || return 2
+    ((SECONDS < deadline)) || return 3
+
+    sleep 0.5
+  done
+}
+
+# Starts an application the way it was written down, and prints what app-start prints, with
+# the application's agent, Java runtime, and fresh directory where configured.
+launch() {
+  local name="$1"
+  local started jar seconds kind agent status reason
+  local java_home="" java_version="" fresh_var="" fresh_path="" log="$out_dir/logs/$name.log"
+  local log_offset=0 current_log=""
+
+  kind=none
+  if [[ -s $launches/$name/agent ]]; then
+    read -r jar seconds kind < "$launches/$name/agent"
+  fi
+
+  if [[ -s $launches/$name/java-home ]]; then
+    IFS= read -r java_home < "$launches/$name/java-home"
+    java_version="$(check_java_runtime "$name" "$java_home" "$kind")"
+  fi
+
+  if [[ -s $launches/$name/fresh-dir ]]; then
+    IFS= read -r fresh_var < "$launches/$name/fresh-dir"
+    fresh_path="$out_dir/data/$name/$(date -u +%Y%m%dT%H%M%S.%3NZ)-$$"
+    mkdir -p "$fresh_path"
+
+    if [[ -s $launches/$name/fresh-files ]]; then
+      local fresh_file real_out host_mcp_dir real_host_mcp="" real_file
+      real_out="$(realpath "$out_dir")"
+      host_mcp_dir="$(dirname "$real_out")/.host/$(basename "$real_out")/mcp"
+      [[ ! -d $host_mcp_dir ]] || real_host_mcp="$(realpath "$host_mcp_dir")"
+      while IFS= read -r fresh_file; do
+        [[ -n $fresh_file ]] || continue
+        [[ -f $fresh_file && ! -L $fresh_file ]] || fail "--fresh-file: $fresh_file is not a regular file"
+        real_file="$(realpath "$fresh_file")"
+        if [[ $real_file != "$real_out"/* && ( -z $real_host_mcp || $real_file != "$real_host_mcp"/* ) ]]; then
+          fail "--fresh-file: $fresh_file resolves outside $out_dir and $host_mcp_dir"
+        fi
+        cp "$real_file" "$fresh_path/$(basename "$fresh_file")"
+      done < "$launches/$name/fresh-files"
+    fi
+  fi
+
+  if [[ -f $log ]]; then
+    log_offset="$(wc -c < "$log" | tr -d '[:space:]')"
+  fi
+
+  if [[ -n $fresh_var ]]; then
+    started="$(
+      printf -v "$fresh_var" '%s' "$fresh_path"
+      export "$fresh_var"
+      bash "$launches/$name/start"
+    )"
+  else
+    started="$(bash "$launches/$name/start")"
+  fi
+
+  if [[ -n $java_home ]]; then
+    if [[ -n $java_version ]]; then
+      # shellcheck disable=SC2016
+      started="$(print_json --argjson started "$started" --arg home "$java_home" --arg version "$java_version" '$started + {java: {$home, $version}}')"
+    else
+      # shellcheck disable=SC2016
+      started="$(print_json --argjson started "$started" --arg home "$java_home" '$started + {java: {$home, version: null}}')"
+    fi
+  fi
+
+  if [[ -n $fresh_path ]]; then
+    # shellcheck disable=SC2016
+    started="$(print_json --argjson started "$started" --arg freshDir "$fresh_path" '$started + {$freshDir}')"
+  fi
+
+  if [[ $kind == none ]]; then
+    echo "$started"
+    return
+  fi
+
+  # The variables in the filters are jq's own.
+  # shellcheck disable=SC2016
+  started="$(print_json --argjson started "$started" --arg jar "$jar" '$started + {agentJar: $jar}')"
+
+  if ((seconds == 0)); then
+    echo "$started"
+    return
+  fi
+
+  agent="$(await_agent "$name" "$jar" "$seconds" "$log_offset")" && status=0 || status=$?
+
+  case "$status" in
+    0)
+      # shellcheck disable=SC2016
+      print_json --argjson started "$started" --argjson agent "$agent" '$started + {$agent}'
+      return
+      ;;
+    4)
+      reason="$name runs without the Swing agent: its Java lacks jdk.httpserver"
+      if [[ $kind == given ]]; then
+        echo "$started"
+        fail "$reason"
+      fi
+      # shellcheck disable=SC2016
+      print_json --argjson started "$started" '$started + {agent: null}'
+      echo "${0##*/}: $reason" >&2
+      return
+      ;;
+    1)
+      # Give app-run a moment to finish flushing stderr from a JVM that died at startup,
+      # reading only lines written by this launch.
+      current_log="$(launch_log_since "$log" "$log_offset")"
+      if [[ -z $current_log ]]; then
+        sleep 0.2
+        current_log="$(launch_log_since "$log" "$log_offset")"
+      fi
+      if grep -Fq 'Could not find agent library instrument' <<< "$current_log"; then
+        fail "$name's Java lacks java.instrument, which -javaagent needs: add it to the runtime, or set \"agent\": false"
+      fi
+      if grep -Fq 'UnsupportedClassVersionError' <<< "$current_log" \
+        && grep -Eq 'swingagent|swing-agent' <<< "$current_log"; then
+        fail "$name runs on Java older than 17, which the Swing agent needs"
+      fi
+      reason="$name ended before its agent answered: see its log"
+      ;;
+    2) reason="no process of $name opened the agent's jar within $agent_open_seconds s, so it is no JVM that takes JAVA_TOOL_OPTIONS up" ;;
+    *) reason="$name is running, but no agent in it answered within $seconds s: an agent serves once its application shows a window" ;;
+  esac
+
+  # An agent that --agent asked for has to answer.
+  if [[ $kind == given ]]; then
+    echo "$started"
+    fail "$reason"
+  fi
+
+  # shellcheck disable=SC2016
+  print_json --argjson started "$started" '$started + {agent: null}'
+
+  echo "${0##*/}: $name has no agent: $reason" >&2
+}
+
+start() {
+  local name="${1:-}"
+  local env_names=() env_values=() unset_vars=()
+  local kind=image agent="$image_agent" plugins="" seconds=30 jar
+  local java_home="" fresh_dir="" fresh_files=()
+  local var val transit i real_out real_file
+
+  (($# >= 3)) || fail "$usage"
+  shift
+
+  require_name "$name"
+
+  while [[ ${1:-} != -- ]]; do
+    # The one option that takes no value.
+    if [[ ${1:-} == --no-agent ]]; then
+      [[ $kind != given ]] || fail "--agent and --no-agent say different things: give one of them"
+
+      kind=none
+      shift
+      continue
+    fi
+
+    (($# >= 2)) || fail "$usage"
+
+    case "$1" in
+      --java-home)
+        [[ -n $2 ]] || fail "--java-home takes a directory"
+        java_home="$2"
+        ;;
+      --fresh-dir)
+        [[ $2 =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "--fresh-dir takes a variable name, not '$2'"
+        fresh_dir="$2"
+        ;;
+      --fresh-file)
+        [[ -n $2 ]] || fail "--fresh-file takes a file in $out_dir"
+        fresh_files+=("$2")
+        ;;
+      --agent)
+        [[ $kind != none ]] || fail "--agent and --no-agent say different things: give one of them"
+
+        kind=given
+        agent="$(directory_of --agent "$2")"
+        ;;
+      --plugins) plugins="$(directory_of --plugins "$2")" ;;
+      --wait)
+        [[ $2 =~ ^(0|[1-9][0-9]{0,3})$ ]] || fail "--wait takes a number of seconds, not '$2'"
+        seconds="$2"
+        ;;
+      --env)
+        if [[ $2 == *=* ]]; then
+          var="${2%%=*}"
+          val="${2#*=}"
+          [[ $var =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "--env takes <NAME> or <NAME>=<value>, not '$2'"
+        else
+          var="$2"
+          [[ $var =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "--env takes <NAME> or <NAME>=<value>, not '$2'"
+          transit="UI_SANDBOX_APP_ENV_${var}"
+          if [[ -n ${!transit+set} ]]; then
+            val="${!transit}"
+            unset_vars+=("$transit")
+          elif [[ -n ${!var+set} ]]; then
+            val="${!var}"
+          else
+            fail "--env $var: environment variable $var is not set"
+          fi
+        fi
+        env_names+=("$var")
+        env_values+=("$val")
+        ;;
+      *) fail "$usage" ;;
+    esac
+
+    shift 2
+  done
+
+  shift
+
+  (($# > 0)) || fail "$usage"
+
+  # Asked before anything is written down: how the running one was started stays known.
+  ! app_running "$name" || fail "$name is already running (pid $(app_pid "$name")); stop it first, or restart it"
+
+  [[ -z $plugins || $kind != none ]] || fail "--plugins names the plugins of an agent, and --no-agent gives none"
+
+  if [[ $kind != none && -z ${SWING_AGENT_TOKEN:-} ]]; then
+    [[ $kind == image ]] || fail "--agent: SWING_AGENT_TOKEN is not set, and an agent serves nothing without a token"
+
+    echo "${0##*/}: SWING_AGENT_TOKEN is not set, and an agent serves nothing without a token: $name starts without one" >&2
+    kind=none
+  fi
+
+  if ((${#fresh_files[@]} > 0)); then
+    local host_mcp_dir real_host_mcp=""
+    [[ -n $fresh_dir ]] || fail "--fresh-file requires --fresh-dir"
+    real_out="$(realpath "$out_dir")"
+    host_mcp_dir="$(dirname "$real_out")/.host/$(basename "$real_out")/mcp"
+    [[ ! -d $host_mcp_dir ]] || real_host_mcp="$(realpath "$host_mcp_dir")"
+    for val in "${fresh_files[@]}"; do
+      [[ -f $val && ! -L $val ]] || fail "--fresh-file: $val is not a regular file in the container"
+      real_file="$(realpath "$val")"
+      if [[ $real_file != "$real_out"/* && ( -z $real_host_mcp || $real_file != "$real_host_mcp"/* ) ]]; then
+        fail "--fresh-file: $val resolves outside $out_dir and $host_mcp_dir"
+      fi
+    done
+  fi
+
+  if [[ -n $java_home ]]; then
+    check_java_runtime "$name" "$java_home" "$kind" > /dev/null
+  fi
+
+  mkdir -p "$launches/$name"
+  rm -f "${launches:?}/${name:?}/agent" "${launches:?}/${name:?}/java-home" \
+    "${launches:?}/${name:?}/fresh-dir" "${launches:?}/${name:?}/fresh-files"
+
+  if [[ -n $java_home ]]; then
+    printf '%s\n' "$java_home" > "$launches/$name/java-home"
+  fi
+
+  if [[ -n $fresh_dir ]]; then
+    printf '%s\n' "$fresh_dir" > "$launches/$name/fresh-dir"
+  fi
+
+  if ((${#fresh_files[@]} > 0)); then
+    printf '%s\n' "${fresh_files[@]}" > "$launches/$name/fresh-files"
+  fi
+
+  if [[ $kind != none ]]; then
+    if [[ $kind == image && ! -d $agent ]]; then
+      fail "the Swing agent is not mounted in this sandbox: run 'mise exec -- ./gradlew :swing-agent:agent:agentInstall' (then 'tools/ui down' and 'tools/ui up' if the sandbox started before the first build), or pass --no-agent"
+    fi
+
+    jar="$(agent_jar "$agent")"
+
+    env_names+=(JAVA_TOOL_OPTIONS SWING_AGENT_JAR SWING_AGENT_OWN_DISPLAY)
+    env_values+=(
+      "${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-javaagent:$jar"
+      "$jar"
+      "yes"
+    )
+
+    if [[ -n $plugins ]]; then
+      env_names+=(SWING_AGENT_PLUGIN_DIR)
+      env_values+=("$plugins")
+    fi
+
+    # Which agent it has, how long to wait for it, and whether --agent asked for it.
+    echo "$jar $seconds $kind" > "$launches/$name/agent"
+  fi
+
+  # How it is started, as the script that starts it: every variable is set with the shell's
+  # export builtin so no value ever appears in a command line or process list, and the file
+  # stays owner-readable only (0600 inside $XDG_RUNTIME_DIR).
+  (
+    umask 077
+    {
+      echo "#!/usr/bin/env bash"
+      printf 'cd %q\n' "$PWD"
+      if [[ -n $java_home ]]; then
+        printf 'export JAVA_HOME=%q\n' "$java_home"
+        printf 'export PATH=%q:"$PATH"\n' "$java_home/bin"
+      fi
+      if ((${#unset_vars[@]} > 0)); then
+        printf 'unset'
+        printf ' %q' "${unset_vars[@]}"
+        echo
+      fi
+      if ((${#env_names[@]} > 0)); then
+        for i in "${!env_names[@]}"; do
+          printf 'export %s=%q\n' "${env_names[$i]}" "${env_values[$i]}"
+        done
+      fi
+      printf 'exec app-start %q --' "$name"
+      printf ' %q' "$@"
+      echo
+    } > "$launches/$name/start"
+  )
+
+  launch "$name"
+}
+
+restart() {
+  local name="${1:-}"
+
+  (($# == 1)) || fail "$usage"
+
+  require_name "$name"
+
+  [[ -s $launches/$name/start ]] \
+    || fail "no application named $name was started with sandbox-app, so how to start it again is not known"
+
+  if app_pid "$name" > /dev/null; then
+    app-stop "$name" > /dev/null
+  fi
+
+  launch "$name"
+}
+
+stop() {
+  local name
+
+  (($# == 1)) || fail "$usage"
+
+  if [[ $1 != --all ]]; then
+    exec app-stop "$1"
+  fi
+
+  for name in $(started_apps); do
+    ! app_running "$name" || app-stop "$name"
+  done
+}
+
+status() {
+  local name
+
+  if (($# == 1)); then
+    exec app-status "$1"
+  fi
+
+  (($# == 0)) || fail "$usage"
+
+  for name in $(started_apps); do
+    app-status "$name"
+  done
+}
+
+(($# > 0)) || fail "$usage"
+
+command="$1"
+shift
+
+case "$command" in
+  start | restart | stop | status) "$command" "$@" ;;
+  *) fail "$usage" ;;
+esac

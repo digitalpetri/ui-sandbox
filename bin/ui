@@ -1,0 +1,3820 @@
+#!/usr/bin/env bash
+# Usage: tools/ui <command> [<argument>...]
+#
+# A private desktop for this project's GUI applications: a display in a container, where a
+# coding agent starts the application, looks at it, sends it input and takes pictures, and
+# nothing shows on the developer's own desktop. docs/guide.md says more.
+#
+# The sandbox
+#   up [--size <width>x<height>] [--image <name>] [--service <name>]...
+#      [--app <name> [<option>...] [-- <command...>]]
+#                 Builds missing images, starts the desktop (and any requested services) and
+#                 waits until ready. --service may be repeated and expands service groups.
+#                 --app starts an application, as `app start`.
+#   status        Says whether the sandbox is up, which images it runs, and what runs in it.
+#                 Exits 1 when it is down.
+#   mcp [--json]  Prints the URL, http://127.0.0.1:<port>/mcp, at which a client on this machine
+#                 reaches the MCP server of an application in the sandbox, starts the relay
+#                 that leads there, and renders any configured recipe MCP settings templates.
+#                 With --json, prints {"url", "port", "settings"}.
+#   watch [--control | --view | --share]
+#                 Prints the address of a page that shows the desktop. View-only by default;
+#                 --control turns input on in the running desktop, --view locks it again, and
+#                 --share publishes a permanently view-only link over Tailscale (Linux only).
+#   down [--fresh]
+#                 Copies kept service files out, stops the applications, then removes the
+#                 containers and the network. With --fresh, also removes kept service files.
+#   sweep [--all] Removes sandboxes whose desktop no longer runs or whose worktree is gone.
+#                 With --all, every sandbox on this machine.
+#   build [--image <name>] [--service <name>]... [--names]
+#                 Builds the named image (and any base images under it) and/or services, if
+#                 missing, and prints their names. With --names, prints the resolved image
+#                 names without building and without needing Docker.
+#   images [prune]
+#                 Lists the sandboxes' images on this machine, and what holds on to each.
+#                 prune removes the ones nothing holds on to: no container uses it, it is not
+#                 the base of an image that is kept, and it is not this worktree's.
+#
+# Services
+#   service start <name>... | service stop <name>... | service restart <name>...
+#                 Starts, stops, or restarts configured services (expanding groups) on a
+#                 running sandbox, preserving kept files across restarts and stops.
+#   service logs <name> [--tail <lines>] [--follow]
+#                 A service container's output.
+#
+# Applications
+#   app start <name> [--mcp] [--java <version | path>] [--agent <directory> | --no-agent]
+#             [--plugins <directory>] [--env <NAME>[=<value>]]... [--wait <seconds>]
+#             [-- <command...>]
+#                 Starts a recipe from ui-sandbox.json, or an ad hoc command after --, on the
+#                 display. Caller flags override the recipe. The repository is in the container
+#                 at the path it has here, read-only; recipes start in the project root and ad
+#                 hoc commands start in the caller's directory. --java names a JDK version, a
+#                 path in the project, or an absolute path in the image. --agent gives the
+#                 application the agent of a directory instead, such as
+#                 swing-agent/agent/build/agent, and --no-agent gives it none. --plugins gives
+#                 the agent a directory of plugins. --env <NAME> passes a variable from the
+#                 caller's environment without putting its value on a command line. A command
+#                 that is not Java, or shows no window, still starts, with "agent": null.
+#   app stop <name> | app status [<name>] | app restart <name>
+#                 restart starts the application again the way it was started, with whatever
+#                 the build has put on disk by then.
+#   idle [<app>] [<field>...]
+#                 Calls a recipe's idleTool with wait:=true. Without <app>, uses the one
+#                 configured (or running) recipe that defines idleTool.
+#   logs [<name>] [--tail <lines>] [--follow]
+#                 An application's output. With no name, the output of the whole container.
+#                 A name is letters, digits, '.', '_' and '-', from a letter or a digit.
+#
+# The display: what a person at the screen sees and does
+#   shot --out <file.png> [--region <x>,<y>,<width>,<height>] [--to <width>x<height>] [--pointer]
+#                 A picture of the display, popups and menus included: all of it or a part,
+#                 scaled if --to says, with an arrow at the pointer if asked.
+#   shot --out <file.png> --component <query, as JSON> [--region <x>,<y>,<width>,<height>]
+#                 A picture of one component, painted by the component itself.
+#   windows       The windows on the display, with their ids, titles and places.
+#   click <x> <y> [--button left|middle|right] [--count 1|2|3]
+#   move <x> <y>
+#   drag <x>,<y> <x>,<y>... [--button left|middle|right]
+#   scroll <x> <y> [--dy <notches>] [--dx <notches>]
+#   type <text>... | type --stdin
+#   key <key>...  Such as Return, Escape, Tab, ctrl+s, ctrl+shift+Tab.
+#   desktop <command> [<argument>...]
+#                 Anything else of the control server: health, pointer, and `call <tool>
+#                 [<JSON>]` for its other tools, such as raise and place.
+#
+# The Swing agent: components by name, in an application started with an agent
+#   observe | locate | describe | read | perform | settle [<JSON>] [<field>...]
+#                 A tool of the agent. Its arguments are a JSON object, or fields:
+#                 <name>=<text>, or <name>:=<JSON> for a number or a list, with a dot for a
+#                 field of an object. `perform click query.text=Save` is `perform
+#                 action=click query.text=Save`.
+#   call <tool> [<JSON>] [<field>...] | call --stdin <tool>
+#                 Any tool by its name, a plugin's included. With --stdin, its arguments, as
+#                 JSON, are read from standard input, and are in no command line.
+#   tools         The agent's tools and the schemas of their arguments.
+#   agents        The agents that answer, each with the JVM it is in.
+#                 Where more than one answers, each command above takes --main <class or
+#                 jar>, --pid <process id>, --window <window id> or --port <port>.
+#
+# Video
+#   record start [<name>] | record stop
+#                 A video of the display, kept in the output directory.
+#
+# The Swing agent's own tests
+#   agent-tests [--java 17|21|25] [<Gradle argument>...]
+#                 Runs the Swing agent's windowed tests, which send real input, in a second
+#                 sandbox that is theirs alone and is gone when they end (default Java 25).
+#                 Only available in a checkout of ui-sandbox itself. With no Gradle argument,
+#                 both suites: :swing-agent:agent:windowedTest, in about eight minutes.
+#                 Prints a summary, keeps it with the JUnit XML in build/ui/<sandbox>-tests/,
+#                 and exits non-zero when a test failed.
+#
+#   config [check]
+#                 Prints the normalized ui-sandbox.json as JSON. With check, validates
+#                 ui-sandbox.json (and any project Dockerfiles and commands) and exits 0 or 1.
+#   init [<option>...] [-- <command...>]
+#                 Creates or updates ui-sandbox.json, mise pin/lock, tools/ui wrappers,
+#                 .mcp.json, and AGENTS.md. Use --check in CI, --force to replace hand edits.
+#   version       Prints the ui-sandbox release version (or `checkout` from a repository).
+#   exec <command...>   Runs a command in the container.
+#   help                Prints this.
+#   <project-command> [<argument>...]
+#                 Any other verb runs <commands>/<verb> from ui-sandbox.json on the host, in
+#                 the caller's directory, with UI_SANDBOX_* variables set.
+#
+# There is one sandbox per project, named after the path of the project root, so two
+# worktrees have a sandbox each. Its logs and videos go to build/ui/<sandbox>/ in the
+# repository. Only the page that shows the desktop, and the port of `mcp`, are published, on
+# the loopback, on ports Docker chooses. The host needs Docker, Bash, coreutils and Python 3.9+.
+#
+# Each image is tagged with a hash of what goes into it: its files, committed or not, and
+# its settings. A worktree runs the images its own sources describe, so two worktrees with
+# the same sources share them, and a change in one never reaches the other.
+#
+# UI_SANDBOX_BACKEND        linux (default). macos and windows are reserved for VM backends
+#                           (not installed in this checkout; selecting one fails clearly).
+# UI_SANDBOX_MACOS_CONFIG   path to the macOS VM backend's configuration (when installed).
+# UI_SANDBOX_WINDOWS_CONFIG path to the Windows VM backend's configuration (when installed).
+# UI_SANDBOX_APT_SNAPSHOT   the Ubuntu archive snapshot the desktop image takes packages from,
+#                           in place of the one it pins. Set and empty, the live archive: for a
+#                           day when the snapshot host does not answer. It is part of what the
+#                           tag is a hash of, so give it to every command that names the images.
+set -euo pipefail
+unset CDPATH
+
+# Resolves symlinks to the physical path of a file, portably on macOS and Linux.
+resolve_file() {
+  local target="$1" dir
+
+  while [[ -L $target ]]; do
+    dir="$(cd -P "$(dirname "$target")" && pwd -P)"
+    target="$(readlink "$target")"
+    [[ $target == /* ]] || target="$dir/$target"
+  done
+
+  dir="$(cd -P "$(dirname "$target")" && pwd -P)"
+  printf '%s/%s\n' "$dir" "${target##*/}"
+}
+
+# Resolves an absolute path physically, following symlinks (including dangling ones) and
+# normalizing '.' and '..', portably on macOS and Linux.
+resolve_physical_path() {
+  local rest="$1" cur="" seg link hops=0
+
+  [[ $rest == /* ]] || rest="$(pwd -P)/$rest"
+
+  while [[ -n $rest ]]; do
+    if [[ $rest == */* ]]; then
+      seg="${rest%%/*}"
+      rest="${rest#*/}"
+    else
+      seg="$rest"
+      rest=""
+    fi
+
+    case "$seg" in
+      "" | .) continue ;;
+      ..) cur="${cur%/*}" ;;
+      *)
+        if [[ -L "$cur/$seg" ]]; then
+          ((hops += 1))
+          ((hops <= 40)) || die "too many symbolic links while resolving $1"
+          link="$(readlink "$cur/$seg")"
+          if [[ $link == /* ]]; then
+            cur=""
+            rest="${link#/}${rest:+/$rest}"
+          else
+            rest="$link${rest:+/$rest}"
+          fi
+        else
+          cur="$cur/$seg"
+        fi
+        ;;
+    esac
+  done
+
+  printf '%s\n' "${cur:-/}"
+}
+
+# Succeeds when a path is build/ui or lies beneath any build/ui directory.
+is_under_build_ui() {
+  case "$1" in
+    build/ui | build/ui/* | */build/ui | */build/ui/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Succeeds when the verb is a built-in command of ui's own (matching config.py BUILTIN_COMMANDS).
+is_builtin_command() {
+  case "$1" in
+    agent-tests | agents | app | build | call | click | config | describe | desktop | down \
+      | drag | exec | help | idle | images | init | key | locate | logs | mcp | move \
+      | observe | perform | pointer | read | record | scroll | service | settle | shot \
+      | status | sweep | tools | type | up | version | watch | windows)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# Dispatches a non-built-in verb to <root>/<commands>/<verb> on the host, in the caller's
+# directory, with UI_SANDBOX_* variables set. Neither Docker nor a running sandbox is required.
+run_project_command() {
+  local verb="$1"
+  shift
+  local cmd_pattern='^[a-z][a-z0-9-]{0,31}$'
+  local commands_rel cmd_real rc=0
+
+  # Validate verb syntax before loading config or touching the filesystem: nothing with '/',
+  # '.', or a leading '-' can ever reach a path check.
+  if [[ ! $verb =~ $cmd_pattern ]]; then
+    die "there is no command '$verb': see 'tools/ui help'"
+  fi
+
+  conf_load
+
+  commands_rel="$(conf_get commands)"
+  [[ -n $commands_rel ]] || die "there is no command '$verb': see 'tools/ui help'"
+
+  cmd_real="$(python3 -I "$home/lib/ui-sandbox/config.py" resolve-command "$root" "$commands_rel" "$verb")" || rc=$?
+  if ((rc == 3)); then
+    die "there is no command '$verb': see 'tools/ui help'"
+  elif ((rc != 0)); then
+    exit "$rc"
+  fi
+
+  export UI_SANDBOX_ROOT="$root"
+  export UI_SANDBOX_PROJECT="$project_name"
+  export UI_SANDBOX_NAME="$sandbox"
+  export UI_SANDBOX_DESKTOP="$desktop"
+  export UI_SANDBOX_NETWORK="$network"
+  export UI_SANDBOX_OUTPUT="$out"
+  export UI_SANDBOX_UI="$self"
+
+  exec "$cmd_real" "$@"
+}
+
+# Succeeds when two physical absolute paths are equal or one lies inside the other.
+paths_overlap() {
+  local a="${1%/}" b="${2%/}"
+
+  [[ -n $a ]] || a=/
+  [[ -n $b ]] || b=/
+
+  [[ $a == "$b" || $a == / || $b == / || $a == "$b"/* || $b == "$a"/* ]]
+}
+
+# Encodes one key=value field for Docker's --mount CSV parser (RFC 4180).
+csv_mount_field() {
+  local field="$1" escaped
+
+  if [[ $field == *,* || $field == *\"* || $field == *$'\n'* || $field == *$'\r'* ]]; then
+    escaped="${field//\"/\"\"}"
+    printf '"%s"\n' "$escaped"
+  else
+    printf '%s\n' "$field"
+  fi
+}
+
+# Formats a Docker --mount bind specification, CSV-encoding source and target so paths
+# containing commas or quotes survive intact.
+bind_mount_spec() {
+  local src="$1" dst="$2" mode="${3:-readonly}"
+  local src_field dst_field
+
+  src_field="$(csv_mount_field "source=$src")"
+  dst_field="$(csv_mount_field "target=$dst")"
+
+  if [[ $mode == readonly ]]; then
+    printf 'type=bind,%s,%s,readonly\n' "$src_field" "$dst_field"
+  else
+    printf 'type=bind,%s,%s\n' "$src_field" "$dst_field"
+  fi
+}
+
+# The tool's own files: a release unpacked by mise, or a checkout of ui-sandbox.
+self="$(resolve_file "${BASH_SOURCE[0]}")"
+home="$(cd -P "$(dirname "$self")/.." && pwd -P)"
+
+if [[ -f $home/lib/ui-sandbox/VERSION ]]; then
+  IFS= read -r ui_version < "$home/lib/ui-sandbox/VERSION"
+else
+  ui_version=checkout
+fi
+
+desktop_repository=ui-sandbox-desktop
+java_repository_prefix=ui-sandbox-java-
+default_image=desktop
+project_name=""
+swing_driver_bin=/opt/ui-sandbox/swing/bin
+
+# Config fields loaded on demand from lib/ui-sandbox/config.py into two parallel arrays
+# (bash 3.2 has no associative arrays). Commands that need no config never start Python.
+conf_keys=()
+conf_vals=()
+conf_loaded=false
+
+require_python() {
+  command -v python3 > /dev/null 2>&1 \
+    || die "ui reads ui-sandbox.json with python3, 3.9 or later, which is not on PATH"
+
+  python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2> /dev/null \
+    || die "ui reads ui-sandbox.json with python3, 3.9 or later"
+}
+
+conf_load() {
+  [[ $conf_loaded == false ]] || return 0
+
+  require_python
+  read_config_fields || exit 1
+}
+
+# Help can still give the built-in usage if the project config cannot be read.
+read_config_fields() {
+  local tmp key val
+  tmp="$(umask 077 && mktemp)" || return 1
+  if ! python3 -I "$home/lib/ui-sandbox/config.py" fields "$root" > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+
+  conf_keys=()
+  conf_vals=()
+
+  while IFS= read -r -d '' key && IFS= read -r -d '' val; do
+    conf_keys+=("$key")
+    conf_vals+=("$val")
+  done < "$tmp"
+
+  rm -f "$tmp"
+
+  conf_loaded=true
+  project_name="$(conf_get name)"
+  default_image="$(conf_get image)"
+  [[ -n $default_image ]] || default_image=desktop
+}
+
+conf_get() {
+  local target="$1" i
+
+  if ((${#conf_keys[@]} > 0)); then
+    for i in "${!conf_keys[@]}"; do
+      if [[ ${conf_keys[$i]} == "$target" ]]; then
+        printf '%s\n' "${conf_vals[$i]}"
+        return 0
+      fi
+    done
+  fi
+}
+
+conf_list() {
+  local target="$1" i
+
+  if ((${#conf_keys[@]} > 0)); then
+    for i in "${!conf_keys[@]}"; do
+      if [[ ${conf_keys[$i]} == "$target" ]]; then
+        printf '%s\n' "${conf_vals[$i]}"
+      fi
+    done
+  fi
+}
+
+conf_has() {
+  local target="$1" i
+
+  if ((${#conf_keys[@]} > 0)); then
+    for i in "${!conf_keys[@]}"; do
+      if [[ ${conf_keys[$i]} == "$target" ]]; then
+        return 0
+      fi
+    done
+  fi
+
+  return 1
+}
+
+# Every container and network of a sandbox carries the sandbox's name under this label, and
+# the root it belongs to. That is how a stray one is found.
+label=ui-sandbox.sandbox
+
+die() {
+  echo "ui: $*" >&2
+  exit 1
+}
+
+note() {
+  echo "ui: $*" >&2
+}
+
+# Runs git without GIT_* environment variables, which would redirect repository discovery.
+clean_git() (
+  local var
+
+  while IFS= read -r var; do
+    unset "$var"
+  done < <(compgen -e GIT_ || true)
+
+  exec git "$@"
+)
+
+# Names the sandbox that the commands below work on, and what belongs to it.
+use() {
+  sandbox="$1"
+
+  desktop="$sandbox-desktop"
+  network="$sandbox"
+
+  # The output directory, where the sandbox leaves logs and videos for its caller. The
+  # container has it at this same path, so a path one side prints is a path on the other.
+  out="$root/build/ui/$sandbox"
+
+  # Host-owned state (kept service files and rendered MCP settings) sits beside the output
+  # directory under build/ui/.host/<sandbox>/, outside every container's writable mount. The
+  # desktop container sees it only through the read-only mount of the repository root.
+  host_state="$root/build/ui/.host/$sandbox"
+}
+
+project_in_build_ui=""
+
+# Finds the project root without exiting on absence, setting root, workdir, project_start,
+# project_toplevel, and project_in_build_ui. Returns 0 when ui-sandbox.json is found, 1 otherwise.
+find_project_root() {
+  local caller_dir="${UI_SANDBOX_CALLER_DIR:-}"
+  local cwd_logical cwd_start dir caller_real
+
+  unset UI_SANDBOX_CALLER_DIR
+
+  project_in_build_ui=""
+  cwd_logical="$(pwd -L)"
+  cwd_start="$(pwd -P)"
+  project_start="$cwd_start"
+
+  if is_under_build_ui "$cwd_logical" || is_under_build_ui "$cwd_start"; then
+    project_in_build_ui="$cwd_start"
+    return 1
+  fi
+
+  if [[ -n $caller_dir ]]; then
+    if is_under_build_ui "$caller_dir"; then
+      project_in_build_ui="$caller_dir"
+      return 1
+    fi
+    if [[ -d $caller_dir ]]; then
+      caller_real="$(cd -P "$caller_dir" && pwd -P)"
+      if is_under_build_ui "$caller_real"; then
+        project_in_build_ui="$caller_real"
+        return 1
+      fi
+      case "$caller_real/" in
+        "${cwd_start%/}"/*)
+          cd "$caller_real"
+          project_start="$caller_real"
+          ;;
+      esac
+    fi
+  fi
+
+  project_toplevel="$(clean_git rev-parse --show-toplevel 2> /dev/null || true)"
+
+  if [[ -n $project_toplevel ]]; then
+    project_toplevel="$(cd -P "$project_toplevel" && pwd -P)"
+    if is_under_build_ui "$project_toplevel"; then
+      project_in_build_ui="$project_toplevel"
+      return 1
+    fi
+  fi
+
+  dir="$project_start"
+  root=""
+
+  while true; do
+    if [[ $dir != */build/ui && $dir != */build/ui/* && -f $dir/ui-sandbox.json ]]; then
+      root="$dir"
+      break
+    fi
+
+    if [[ -z $project_toplevel || $dir == "$project_toplevel" || $dir == / ]]; then
+      break
+    fi
+
+    dir="${dir%/*}"
+    [[ -n $dir ]] || dir=/
+  done
+
+  [[ -n $root ]] || return 1
+
+  # Commands in the container start in the directory this was run from, when that is in the
+  # project, so that a relative path means the same on both sides.
+  workdir="$(pwd -P)"
+
+  case "$workdir/" in
+    "${root%/}"/*) ;;
+    *) workdir="$root" ;;
+  esac
+
+  return 0
+}
+
+# Finds the project root: the nearest directory holding ui-sandbox.json, walking up from the
+# working directory to the root of its git worktree (or checking only the working directory
+# outside git). When a wrapper starts us from its root with UI_SANDBOX_CALLER_DIR pointing
+# inside that directory, discovery starts from the caller's directory so nested projects and
+# nested git worktrees keep their own config and boundary.
+resolve_project() {
+  local slug checksum
+
+  if ! find_project_root; then
+    if [[ -n $project_in_build_ui ]]; then
+      die "$project_in_build_ui is inside build/ui/, which is sandbox output and not a project directory"
+    elif [[ -n $project_toplevel ]]; then
+      die "no ui-sandbox.json in $project_start or above it, up to the worktree's root $project_toplevel: run 'ui init' to make one"
+    else
+      die "no ui-sandbox.json in $project_start: run 'ui init' to make one"
+    fi
+  fi
+
+  # The sandbox's name: the directory's own, to read, and a checksum of the whole path, which
+  # is what tells two worktrees apart.
+  slug="$(printf '%s' "${root##*/}" | tr -c 'A-Za-z0-9' '-' | tr 'A-Z' 'a-z' | cut -c 1-24)"
+  read -r checksum _ < <(printf '%s' "$root" | cksum)
+
+  use "ui-sandbox-$slug-$(printf '%08x' "$checksum")"
+}
+
+# What an application's name may be, as sandbox-app holds it: it names a log file, and holds
+# nothing that means something to a path or a command line.
+name_pattern='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+
+# Every command but help works through Docker. One that does not answer is said at once: it
+# must never read as a sandbox that is down, or as one that is gone.
+docker_platform=""
+
+# Normalizes an OCI/Docker platform string (such as linux/x86_64 or linux/arm64/v8) to the
+# canonical os/arch[/variant] form used in image tags and cache lookups.
+normalize_platform() {
+  local platform
+
+  platform="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+  platform="${platform%/}"
+
+  case "$platform" in
+    linux/x86_64 | linux/amd64) printf '%s\n' linux/amd64 ;;
+    linux/aarch64 | linux/aarch64/v8 | linux/arm64 | linux/arm64/v8) printf '%s\n' linux/arm64 ;;
+    *) printf '%s\n' "$platform" ;;
+  esac
+}
+
+# Prints the target platform for local image tags, lookups, and builds: DOCKER_DEFAULT_PLATFORM
+# when set and non-empty, otherwise the Docker daemon's own os/arch, or the host's normalized
+# linux/<arch> when Docker was not queried (such as `build --names`).
+effective_platform() {
+  if [[ -n ${DOCKER_DEFAULT_PLATFORM:-} ]]; then
+    normalize_platform "$DOCKER_DEFAULT_PLATFORM"
+  elif [[ -n $docker_platform ]]; then
+    printf '%s\n' "$docker_platform"
+  else
+    normalize_platform "linux/$(uname -m)"
+  fi
+}
+
+require_docker() {
+  local said raw
+
+  said="$(docker version --format '{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}' 2>&1)" \
+    || die "Docker does not answer: ${said##*$'\n'}"
+
+  docker_platform=""
+  if [[ $said == *" "* ]]; then
+    raw="${said#* }"
+    if [[ $raw == ?*/?* ]]; then
+      docker_platform="$(normalize_platform "$raw")"
+    fi
+  fi
+}
+
+# Says whether the command line holds --stdin, which a command in the container takes as a
+# word of its own: its standard input is then passed on to it.
+wants_stdin() {
+  local word
+
+  for word in "$@"; do
+    [[ $word != --stdin ]] || return 0
+  done
+
+  return 1
+}
+
+help_entry() {
+  local name="$1" description="$2" detail="${3:-}"
+
+  if [[ -n $detail ]]; then
+    description="${description:+$description }($detail)"
+  fi
+
+  if [[ -n $description ]]; then
+    printf '  %-16s %s\n' "$name" "$description"
+  else
+    printf '  %s\n' "$name"
+  fi
+}
+
+# Prints this file's description (the comment at its top), plus the project's configured
+# recipes, services, and images when ui-sandbox.json is present and valid.
+help() {
+  local item desc detail build_cmd jver jhome jhost idle_tool kind addr members on_img
+
+  sed -n -e '2,${ /^#/!q; s/^# \{0,1\}//p; }' "${BASH_SOURCE[0]}"
+
+  find_project_root || return 0
+  (require_python) 2> /dev/null || return 0
+
+  if ! read_config_fields 2> /dev/null; then
+    note "ui-sandbox.json has errors: run 'tools/ui config check'"
+    return 0
+  fi
+
+  echo ""
+  echo "Project: $project_name (default image: $default_image)"
+
+  if conf_has apps; then
+    echo ""
+    echo "Recipes (tools/ui app start <name>)"
+    while IFS= read -r item; do
+      desc="$(conf_get "apps.$item.description")"
+      jver="$(conf_get "apps.$item.java.version")"
+      jhome="$(conf_get "apps.$item.java.home")"
+      jhost="$(conf_get "apps.$item.java.host.raw")"
+      idle_tool="$(conf_get "apps.$item.idleTool")"
+      build_cmd="$(conf_get "apps.$item.build")"
+      detail="${jver:-${jhome:-$jhost}}"
+      [[ -z $detail ]] || detail="Java $detail"
+      if [[ -n $idle_tool ]]; then
+        detail="${detail:+$detail; }idle: $idle_tool"
+      fi
+      help_entry "$item" "$desc" "$detail"
+      if [[ -n $build_cmd ]]; then
+        printf '  %-16s build: %s\n' "" "$build_cmd"
+      fi
+    done < <(conf_list apps)
+  fi
+
+  if conf_has services; then
+    echo ""
+    echo "Services (tools/ui up --service <name>, tools/ui service start <name>)"
+    while IFS= read -r item; do
+      desc="$(conf_get "services.$item.description")"
+      kind="$(conf_get "services.$item.kind")"
+      detail=""
+      if [[ $kind == group ]]; then
+        members="$(conf_list "services.$item.services" | paste -sd ',' - | sed 's/,/, /g')"
+        detail="group: $members"
+      else
+        addr="$(conf_get "services.$item.address")"
+        [[ -z $addr ]] || detail="$addr"
+      fi
+      if [[ -n $desc ]]; then
+        help_entry "$item" "$desc" "$detail"
+      else
+        help_entry "$item" "$detail"
+      fi
+    done < <(conf_list services)
+  fi
+
+  if conf_has images; then
+    echo ""
+    echo "Images (tools/ui up --image <name>)"
+    while IFS= read -r item; do
+      desc="$(conf_get "images.$item.description")"
+      on_img="$(conf_get "images.$item.on")"
+      help_entry "$item" "on $on_img${desc:+; $desc}"
+    done < <(conf_list images)
+  fi
+
+  if conf_has commands.runnable; then
+    echo ""
+    echo "Project commands (tools/ui <command>)"
+    while IFS= read -r item; do
+      desc="$(conf_get "commands.runnable.$item.summary")"
+      help_entry "$item" "$desc"
+    done < <(conf_list commands.runnable)
+  fi
+
+  if conf_has commands.shadowed; then
+    local cmds_rel
+    cmds_rel="$(conf_get commands)"
+    while IFS= read -r item; do
+      note "$cmds_rel/$item has the name of a command of ui's own, and never runs: rename it"
+    done < <(conf_list commands.shadowed)
+  fi
+}
+
+config_cmd() {
+  require_python
+
+  case "${1:-}" in
+    "")
+      (($# == 0)) || die "usage: tools/ui config [check]"
+      python3 -I "$home/lib/ui-sandbox/config.py" show "$root"
+      ;;
+    check)
+      (($# == 1)) || die "usage: tools/ui config [check]"
+      python3 -I "$home/lib/ui-sandbox/config.py" check "$root"
+      echo "ui-sandbox.json is valid"
+      ;;
+    *)
+      die "usage: tools/ui config [check]"
+      ;;
+  esac
+}
+
+is_running() {
+  [[ $(docker inspect --type container --format '{{.State.Running}}' "$1" 2> /dev/null) == true ]]
+}
+
+has_image() {
+  local wanted actual
+
+  actual="$(docker image inspect --format '{{.Os}}/{{.Architecture}}{{if .Variant}}/{{.Variant}}{{end}}' "$1" 2> /dev/null)" \
+    || return 1
+
+  if [[ -n ${2:-} ]]; then
+    wanted="$(normalize_platform "$2")"
+  else
+    wanted="$(effective_platform)"
+  fi
+
+  if [[ -n $wanted && $actual == ?*/?* ]]; then
+    [[ $(normalize_platform "$actual") == "$wanted" ]] || return 1
+  fi
+
+  return 0
+}
+
+require_up() {
+  is_running "$desktop" || die "the sandbox is not up: run 'tools/ui up' first"
+}
+
+# Runs a command in the desktop's container, with no terminal: what it prints is what the
+# caller reads.
+inside() {
+  docker exec --workdir "$workdir" "$desktop" "$@"
+}
+
+# As inside, for a command that reads its standard input when it is given --stdin: then it is
+# given this one's.
+inside_reading() {
+  if wants_stdin "$@"; then
+    docker exec --interactive --workdir "$workdir" "$desktop" "$@"
+  else
+    inside "$@"
+  fi
+}
+
+# The port in the container that Docker publishes for `mcp`, where the relay listens: see mcp.
+mcp_relay_port=7840
+
+# A token no other sandbox has: 24 random bytes, in hexadecimal.
+token() {
+  head -c 24 /dev/urandom | od -A n -t x1 | tr -d ' \n'
+}
+
+# Prints the names of the sandboxes there are on this machine, whoever they belong to.
+sandboxes() {
+  local containers networks
+
+  containers="$(docker ps --all --filter "label=$label" --format "{{.Label \"$label\"}}")" || return 1
+  networks="$(docker network ls --filter "label=$label" --format "{{.Label \"$label\"}}")" || return 1
+
+  printf '%s\n%s\n' "$containers" "$networks" | sed '/^$/d' | sort -u
+}
+
+# Prints the containers and the network of a sandbox that Docker has, a name to a line. Ends
+# the command when Docker can't list them: nothing listed must mean nothing there.
+holdings() {
+  local containers networks
+
+  containers="$(docker ps --all --filter "label=$label=$1" --format '{{.Names}}')" \
+    || die "Docker did not list the containers of $1"
+  networks="$(docker network ls --filter "label=$label=$1" --format '{{.Name}}')" \
+    || die "Docker did not list the networks of $1"
+
+  # Split into their names, which hold no space.
+  # shellcheck disable=SC2086
+  printf '%s\n' $containers $networks
+}
+
+# Removes a sandbox's containers and network, whatever state they are in. Ends the command
+# when Docker can't list them or won't remove one.
+remove() {
+  local containers networks id
+
+  containers="$(docker ps --all --quiet --filter "label=$label=$1")" \
+    || die "Docker did not list the containers of $1"
+
+  for id in $containers; do
+    docker rm --force --volumes "$id" > /dev/null || die "Docker did not remove the container $id of $1"
+  done
+
+  networks="$(docker network ls --quiet --filter "label=$label=$1")" \
+    || die "Docker did not list the networks of $1"
+
+  for id in $networks; do
+    docker network rm "$id" > /dev/null || die "Docker did not remove the network $id of $1"
+  done
+}
+
+# The images. Each is tagged with a hash of what goes into it, and built only when no image
+# of that tag is on the machine. Every image built here carries the label ui-sandbox.image,
+# desktop or sandbox, and a sandbox image names the image it was built on in ui-sandbox.base:
+# `images` goes by them.
+
+# SHA-256, as sha256sum prints it, of the files named or of standard input. macOS has
+# shasum in its place.
+checksum() {
+  if command -v sha256sum > /dev/null; then
+    sha256sum "$@"
+  else
+    shasum -a 256 "$@"
+  fi
+}
+
+# Converts a .dockerignore glob pattern (with **, *, ?) into an extended regex matching a
+# context-relative path or any file inside a matched directory.
+dockerignore_regex() {
+  local pat="$1" i=0 len ch next out='^'
+
+  pat="${pat#/}"
+  pat="${pat#./}"
+  pat="${pat%/}"
+  len=${#pat}
+
+  while ((i < len)); do
+    ch="${pat:i:1}"
+    if [[ $ch == '*' ]]; then
+      if [[ ${pat:i:3} == '**/' ]]; then
+        out+='(.*/)?'
+        ((i += 3))
+        continue
+      elif [[ ${pat:i:2} == '**' ]]; then
+        out+='.*'
+        ((i += 2))
+        continue
+      else
+        out+='[^/]*'
+      fi
+    elif [[ $ch == '?' ]]; then
+      out+='[^/]'
+    elif [[ $ch == '\' && $((i + 1)) -lt $len ]]; then
+      ((i += 1))
+      next="${pat:i:1}"
+      case "$next" in
+        .|+|'^'|'$'|'('|')'|'['|']'|'{'|'}'|'|'|'\'|'*'|'?') out+="\\$next" ;;
+        *) out+="$next" ;;
+      esac
+    else
+      case "$ch" in
+        .|+|'^'|'$'|'('|')'|'['|']'|'{'|'}'|'|') out+="\\$ch" ;;
+        *) out+="$ch" ;;
+      esac
+    fi
+    ((i += 1))
+  done
+
+  printf '%s(/.*)?$\n' "$out"
+}
+
+# Filters newline-delimited context-relative paths against a .dockerignore file, if present.
+apply_dockerignore() {
+  local ignore_file="$1"
+  local rules_neg=() rules_re=()
+  local line neg path ignored i
+
+  if [[ ! -f $ignore_file ]]; then
+    cat
+    return
+  fi
+
+  while IFS= read -r line || [[ -n $line ]]; do
+    line="${line%$'\r'}"
+    # Skip blank lines and comments (leading #).
+    [[ -n $line && $line != \#* ]] || continue
+    if [[ $line == \!* ]]; then
+      neg=1
+      line="${line#\!}"
+    else
+      neg=0
+    fi
+    [[ -n $line ]] || continue
+    rules_neg+=("$neg")
+    rules_re+=("$(dockerignore_regex "$line")")
+  done < "$ignore_file"
+
+  if ((${#rules_re[@]} == 0)); then
+    cat
+    return
+  fi
+
+  while IFS= read -r path; do
+    ignored=0
+    for i in "${!rules_re[@]}"; do
+      if [[ $path =~ ${rules_re[$i]} ]]; then
+        if ((rules_neg[i] == 1)); then
+          ignored=0
+        else
+          ignored=1
+        fi
+      fi
+    done
+    if ((ignored == 0)); then
+      printf '%s\n' "$path"
+    fi
+  done
+}
+
+# Usage: context_files <directory> <path pattern>...
+# Prints the files an image's build is sent from under those paths of a directory: all of
+# them except build/IDE artifacts, Python bytecode, and anything excluded by the context's
+# .dockerignore. One path to a line, relative to the directory, in the one order.
+context_files() (
+  cd "$1"
+  shift
+
+  # The patterns are expanded here, in the directory.
+  # shellcheck disable=SC2068
+  find $@ \( -name build -o -name .gradle -o -name .kotlin -o -name external -o -name .idea -o -name .vscode -o -name __pycache__ \) -prune \
+    -o -type f ! -name .DS_Store ! -name '*.iml' ! -name '*.log' ! -name '*.pyc' ! -name '*.pyo' -print \
+    | sed -e 's|^\./||' -e '/^\.dockerignore$/d' | LC_ALL=C sort | apply_dockerignore .dockerignore
+)
+
+# Prints the Java feature versions listed in images/java/versions, one per line.
+java_versions() {
+  local version ref
+  local versions_file="$home/images/java/versions"
+
+  [[ -f $versions_file ]] || die "missing $versions_file"
+
+  while read -r version ref; do
+    [[ -n $version && $version != \#* ]] || continue
+    printf '%s\n' "$version"
+  done < "$versions_file"
+}
+
+# Prints the pinned Temurin JDK image reference for a Java feature version from images/java/versions.
+java_jdk_ref() {
+  local wanted="$1" version ref available=""
+  local versions_file="$home/images/java/versions"
+
+  [[ -f $versions_file ]] || die "missing $versions_file"
+
+  while read -r version ref; do
+    [[ -n $version && $version != \#* ]] || continue
+    available="${available:+$available, }$version"
+    if [[ $version == "$wanted" ]]; then
+      printf '%s\n' "$ref"
+      return 0
+    fi
+  done < "$versions_file"
+
+  die "no Java $wanted in images/java/versions: available: $available"
+}
+
+# Succeeds when the name is a base image (desktop or java-<version> in images/java/versions).
+is_base_image() {
+  local name="$1" version
+
+  if [[ $name == desktop ]]; then
+    return 0
+  fi
+
+  if [[ $name == java-* ]]; then
+    while read -r version; do
+      if [[ java-$version == "$name" ]]; then
+        return 0
+      fi
+    done < <(java_versions)
+  fi
+
+  return 1
+}
+
+# Succeeds when the name is a project image defined in ui-sandbox.json.
+is_project_image() {
+  conf_has "images.$1.directory"
+}
+
+# Ensures the named base or project image exists.
+validate_image_name() {
+  local name="$1" version available="desktop" img
+
+  if is_base_image "$name" || is_project_image "$name"; then
+    return 0
+  fi
+
+  while read -r version; do
+    available="$available, java-$version"
+  done < <(java_versions)
+
+  if conf_has images; then
+    while IFS= read -r img; do
+      available="$available, $img"
+    done < <(conf_list images)
+  fi
+
+  die "unknown image '$name': available images are $available"
+}
+
+# Prints the base image (desktop or java-<version>) at the bottom of an image's `on` chain.
+base_image_of_name() {
+  local cur="$1"
+
+  while ! is_base_image "$cur"; do
+    cur="$(conf_get "images.$cur.on")"
+    [[ -n $cur ]] || { echo desktop; return 0; }
+  done
+
+  printf '%s\n' "$cur"
+}
+
+# Populates resolved_chain_names with the bottom-up chain from desktop to <name>.
+image_chain_names() {
+  local cur="$1" rev=() i
+
+  while true; do
+    rev+=("$cur")
+    if [[ $cur == desktop ]]; then
+      break
+    elif [[ $cur == java-* ]]; then
+      cur=desktop
+    else
+      cur="$(conf_get "images.$cur.on")"
+      [[ -n $cur ]] || cur=desktop
+    fi
+  done
+
+  resolved_chain_names=()
+  for ((i = ${#rev[@]} - 1; i >= 0; i--)); do
+    resolved_chain_names+=("${rev[$i]}")
+  done
+}
+
+# Computes a project image's content-tagged ref, build arguments, and extra contexts.
+# Sets project_image_ref, project_context_dir, project_dockerfile_abs, project_build_args,
+# and project_context_args.
+resolve_project_image() {
+  local img_name="$1" base_ref="$2"
+  local rel_dir rel_df on_img platform ctx ctx_path ctx_raw ctx_env
+  local hash_args=() i tag
+
+  rel_dir="$(conf_get "images.$img_name.directory")"
+  rel_df="$(conf_get "images.$img_name.dockerfile")"
+  on_img="$(conf_get "images.$img_name.on")"
+
+  project_context_dir="$(resolve_physical_path "$root/$rel_dir")"
+  [[ $project_context_dir == "$root" || $project_context_dir == "$root"/* ]] \
+    || die "images.$img_name.directory: '$rel_dir' leaves the project"
+  [[ -d $project_context_dir ]] \
+    || die "images.$img_name.directory: $project_context_dir is not a directory"
+
+  project_dockerfile_abs="$(resolve_physical_path "$root/$rel_df")"
+  [[ $project_dockerfile_abs == "$root" || $project_dockerfile_abs == "$root"/* ]] \
+    || die "images.$img_name.dockerfile: '$rel_df' leaves the project"
+  [[ -f $project_dockerfile_abs ]] \
+    || die "images.$img_name.dockerfile: $project_dockerfile_abs does not exist"
+
+  python3 -I "$home/lib/ui-sandbox/config.py" check-dockerfile "$root" "$rel_df" "$on_img" || exit 1
+
+  project_build_args=(--build-arg "BASE=$base_ref")
+  hash_args=(--build-arg "BASE=$base_ref")
+  if ((${#conf_keys[@]} > 0)); then
+    for i in "${!conf_keys[@]}"; do
+      if [[ ${conf_keys[$i]} == "images.$img_name.buildArgs" ]]; then
+        project_build_args+=(--build-arg "${conf_vals[$i]}")
+        hash_args+=(--build-arg "${conf_vals[$i]}")
+      fi
+    done
+  fi
+
+  project_context_args=()
+  if conf_has "images.$img_name.contexts"; then
+    while IFS= read -r ctx; do
+      [[ -n $ctx ]] || continue
+      ctx_path="$(conf_get "images.$img_name.contexts.$ctx.path")"
+      ctx_raw="$(conf_get "images.$img_name.contexts.$ctx.raw")"
+      ctx_env="$(conf_get "images.$img_name.contexts.$ctx.fromEnv")"
+
+      if [[ -z $ctx_path ]]; then
+        die "the image $img_name takes its context $ctx from $ctx_env, which is not set"
+      fi
+
+      if [[ ! -d $ctx_path ]]; then
+        die "the image $img_name takes its context $ctx from ${ctx_raw:-$ctx_path}, which is no directory: put them there${ctx_env:+, or set $ctx_env}"
+      fi
+
+      project_context_args+=(--build-context "$ctx=$ctx_path")
+      hash_args+=(--extra-context "$ctx=$ctx_path")
+    done < <(conf_list "images.$img_name.contexts")
+  fi
+
+  platform="$(effective_platform)"
+  if [[ -n $platform ]]; then
+    hash_args+=(--platform "$platform")
+  fi
+
+  tag="$(
+    python3 -I "$home/lib/ui-sandbox/context.py" hash \
+      --context "$project_context_dir" \
+      --dockerfile "$project_dockerfile_abs" \
+      --dockerfile-rel "$rel_df" \
+      "${hash_args[@]}"
+  )" || exit 1
+
+  project_image_ref="ui-sandbox-${project_name}-image-${img_name}:${tag}"
+}
+
+# Names the desktop image and the requested base or project image in desktop_image,
+# target_image, target_chain (comma-separated names from desktop up), resolved_chain_names,
+# and resolved_chain_refs.
+resolve_image() {
+  local name="${1:-$default_image}" step version prev_ref="" ref
+
+  validate_image_name "$name"
+  image_chain_names "$name"
+
+  resolved_chain_refs=()
+  target_chain=""
+
+  for step in "${resolved_chain_names[@]}"; do
+    if [[ $step == desktop ]]; then
+      image_inputs desktop
+      ref="$desktop_repository:$(image_tag)"
+      desktop_image="$ref"
+    elif [[ $step == java-* ]]; then
+      version="${step#java-}"
+      image_inputs "$step"
+      ref="${java_repository_prefix}${version}:$(image_tag)"
+    else
+      resolve_project_image "$step" "$prev_ref"
+      ref="$project_image_ref"
+    fi
+
+    resolved_chain_refs+=("$ref")
+    target_chain="${target_chain:+$target_chain,}$step"
+    prev_ref="$ref"
+  done
+
+  target_image="$prev_ref"
+}
+
+# Says what goes into a base image (desktop or java-<version>), in the variables that its
+# build and its tag both read, so that the two never differ:
+#
+#   context      the directory whose files the build is sent
+#   files        those files, one to a line, relative to it
+#   dockerfile   the Dockerfile among them
+#   settings     the build's own arguments
+#
+# A Java image is built on a desktop image, so desktop_image has to be named first.
+image_inputs() {
+  local version jdk
+
+  case "$1" in
+    desktop)
+      context="$home/images/desktop"
+      files="$(context_files "$context" .)"
+      dockerfile=Dockerfile
+      settings=()
+
+      # Set and empty is a setting too: the live archive.
+      if [[ -n ${UI_SANDBOX_APT_SNAPSHOT+set} ]]; then
+        settings=(--build-arg "APT_SNAPSHOT=$UI_SANDBOX_APT_SNAPSHOT")
+      fi
+      ;;
+    java-*)
+      version="${1#java-}"
+      jdk="$(java_jdk_ref "$version")"
+      context="$home/images/java"
+      # Only Dockerfile enters the build context; the version's pinned JDK digest is carried
+      # in settings so changing another Java's digest never invalidates this image's tag.
+      files=Dockerfile
+      dockerfile=Dockerfile
+      settings=(
+        --build-arg "BASE=$desktop_image"
+        --build-arg "JDK=$jdk"
+        --build-arg "VERSION=$version"
+      )
+      ;;
+    *)
+      validate_image_name "$1"
+      ;;
+  esac
+}
+
+# Prints the tag of the image image_inputs describes: 16 hexadecimal digits of a SHA-256 of
+# its target platform, its settings, and every file, with its path, its contents, and whether
+# it may be run.
+image_tag() {
+  local listing=() file hash path mode platform
+
+  if [[ -n ${1:-} ]]; then
+    platform="$(normalize_platform "$1")"
+  else
+    platform="$(effective_platform)"
+  fi
+
+  while read -r file; do
+    [[ -n $file ]] || continue
+    listing+=("$file")
+  done <<< "$files"
+
+  {
+    printf '%s\n' "dockerfile $dockerfile"
+    [[ -z $platform ]] || printf 'platform %s\n' "$platform"
+    if ((${#settings[@]} > 0)); then
+      printf '%s\n' "${settings[@]}"
+    fi
+
+    if ((${#listing[@]} > 0)); then
+      (
+        cd "$context"
+
+        checksum "${listing[@]}" | while read -r hash path; do
+          mode=644
+          [[ ! -x $path ]] || mode=755
+
+          echo "$hash $mode $path"
+        done
+      )
+    fi
+  } | checksum | cut -c 1-16
+}
+
+# Builds the image image_inputs describes, under a name, from the files it lists and from
+# nothing else: they reach Docker as a tar. Without COPYFILE_DISABLE, the tar of macOS would
+# add a file of its own beside each one.
+build_image() {
+  local name="$1" kind="$2" platform
+  local platform_args=()
+  shift 2
+
+  if [[ -n ${build_platform:-} ]]; then
+    platform="$(normalize_platform "$build_platform")"
+  else
+    platform="$(effective_platform)"
+  fi
+  [[ -z $platform ]] || platform_args=(--platform "$platform")
+
+  note "building $name${platform:+ ($platform)}"
+
+  (cd "$context" && COPYFILE_DISABLE=1 tar -c -f - -T - <<< "$files") \
+    | docker build --tag "$name" --file "$dockerfile" --build-arg "IMAGE=$name" \
+      --label "ui-sandbox.image=$kind" \
+      ${platform_args[@]+"${platform_args[@]}"} "$@" ${settings[@]+"${settings[@]}"} - >&2
+}
+
+# Sets service_image, service_platform, service_context, and service_build_args for a
+# non-group service in ui-sandbox.json. When a second argument (manifest_out) is given for a
+# directory service, writes one NUL-delimited manifest there and hashes that exact manifest so
+# hashing and archiving read the identical file list.
+resolve_service_image() {
+  local svc="$1" manifest_out="${2:-}"
+  local kind rel_dir svc_plat i tag
+  local hash_args=()
+
+  kind="$(conf_get "services.$svc.kind")"
+  svc_plat="$(conf_get "services.$svc.platform")"
+
+  if [[ -n $svc_plat ]]; then
+    service_platform="$(normalize_platform "$svc_plat")"
+  else
+    service_platform="$(effective_platform)"
+  fi
+
+  if [[ $kind == image ]]; then
+    service_image="$(conf_get "services.$svc.image")"
+    return 0
+  fi
+
+  rel_dir="$(conf_get "services.$svc.directory")"
+  service_context="$(resolve_physical_path "$root/$rel_dir")"
+  [[ $service_context == "$root" || $service_context == "$root"/* ]] \
+    || die "services.$svc.directory: '$rel_dir' leaves the project"
+  [[ -d $service_context ]] || die "services.$svc.directory: $service_context is not a directory"
+  [[ -f $service_context/Dockerfile ]] || die "services.$svc.directory: $service_context has no Dockerfile"
+
+  service_build_args=()
+  hash_args=()
+
+  if [[ -n $service_platform ]]; then
+    hash_args+=(--platform "$service_platform")
+  fi
+
+  if ((${#conf_keys[@]} > 0)); then
+    for i in "${!conf_keys[@]}"; do
+      if [[ ${conf_keys[$i]} == "services.$svc.buildArgs" ]]; then
+        service_build_args+=(--build-arg "${conf_vals[$i]}")
+        hash_args+=(--build-arg "${conf_vals[$i]}")
+      fi
+    done
+  fi
+
+  if [[ -n $manifest_out ]]; then
+    python3 -I "$home/lib/ui-sandbox/context.py" manifest \
+      --context "$service_context" \
+      --dockerfile "$service_context/Dockerfile" \
+      --ensure-dockerfile \
+      --out "$manifest_out" || exit 1
+    hash_args+=(--manifest "$manifest_out")
+  else
+    hash_args+=(--ensure-dockerfile)
+  fi
+
+  tag="$(
+    python3 -I "$home/lib/ui-sandbox/context.py" hash \
+      --context "$service_context" \
+      --dockerfile "$service_context/Dockerfile" \
+      --dockerfile-rel Dockerfile \
+      "${hash_args[@]}"
+  )" || exit 1
+
+  service_image="ui-sandbox-${project_name}-service-${svc}:${tag}"
+}
+
+# Builds a directory-based service's image if it is missing on the machine, using one NUL-safe
+# manifest for both the content tag and the tar archive streamed to Docker.
+ensure_service_image() {
+  local svc="$1" kind manifest_file="" platform_args=() build_rc=0
+
+  kind="$(conf_get "services.$svc.kind")"
+
+  if [[ $kind == image ]]; then
+    resolve_service_image "$svc"
+    return 0
+  fi
+
+  manifest_file="$(umask 077 && mktemp)"
+  if ! resolve_service_image "$svc" "$manifest_file"; then
+    rm -f "$manifest_file"
+    exit 1
+  fi
+
+  if has_image "$service_image" "$service_platform"; then
+    rm -f "$manifest_file"
+    return 0
+  fi
+
+  [[ -z $service_platform ]] || platform_args=(--platform "$service_platform")
+  note "building $service_image${service_platform:+ ($service_platform)}"
+
+  (
+    python3 -I "$home/lib/ui-sandbox/context.py" archive \
+      --context "$service_context" \
+      --manifest "$manifest_file" \
+      | docker build --tag "$service_image" --file Dockerfile --build-arg "IMAGE=$service_image" \
+        --label "ui-sandbox.image=service" \
+        --label "ui-sandbox.project=$project_name" \
+        --label "ui-sandbox.service=$svc" \
+        ${platform_args[@]+"${platform_args[@]}"} \
+        ${service_build_args[@]+"${service_build_args[@]}"} - >&2
+  ) || build_rc=$?
+
+  rm -f "$manifest_file"
+  ((build_rc == 0)) || exit "$build_rc"
+}
+
+# Validates service names (including groups), expands groups, and deduplicates while keeping
+# the caller's order. Populates expanded_services.
+expand_services() {
+  local req avail="" kind member seen=" "
+
+  expanded_services=()
+
+  for req in "$@"; do
+    if ! conf_has "services.$req.kind"; then
+      if conf_has services; then
+        avail="$(conf_list services | paste -sd ',' - | sed 's/,/, /g')"
+      fi
+      die "no service named '$req' in ui-sandbox.json${avail:+: available: $avail}"
+    fi
+  done
+
+  for req in "$@"; do
+    kind="$(conf_get "services.$req.kind")"
+    if [[ $kind == group ]]; then
+      while IFS= read -r member; do
+        if [[ $seen != *" $member "* ]]; then
+          seen="$seen$member "
+          expanded_services+=("$member")
+        fi
+      done < <(conf_list "services.$req.services")
+    else
+      if [[ $seen != *" $req "* ]]; then
+        seen="$seen$req "
+        expanded_services+=("$req")
+      fi
+    fi
+  done
+}
+
+# Builds the named base or project image (and every image under it in its chain) when missing.
+ensure_image() {
+  local name="${1:-$default_image}" i step ref prev_ref="" version platform
+  local platform_args=()
+
+  resolve_image "$name"
+
+  if has_image "$target_image"; then
+    return
+  fi
+
+  platform="$(effective_platform)"
+  [[ -z $platform ]] || platform_args=(--platform "$platform")
+
+  for i in "${!resolved_chain_names[@]}"; do
+    step="${resolved_chain_names[$i]}"
+    ref="${resolved_chain_refs[$i]}"
+
+    if ! has_image "$ref"; then
+      if [[ $step == desktop ]]; then
+        image_inputs desktop
+        build_image "$ref" desktop
+      elif [[ $step == java-* ]]; then
+        version="${step#java-}"
+        image_inputs "$step"
+        build_image "$ref" java \
+          --label "ui-sandbox.java=$version" \
+          --label "ui-sandbox.base=$desktop_image"
+      else
+        resolve_project_image "$step" "$prev_ref"
+        note "building $ref${platform:+ ($platform)}"
+        docker build \
+          --file "$project_dockerfile_abs" \
+          --build-arg "IMAGE=$ref" \
+          ${project_build_args[@]+"${project_build_args[@]}"} \
+          ${project_context_args[@]+"${project_context_args[@]}"} \
+          --label "ui-sandbox.image=project" \
+          --label "ui-sandbox.project=$project_name" \
+          --label "ui-sandbox.name=$step" \
+          --label "ui-sandbox.base=$prev_ref" \
+          ${platform_args[@]+"${platform_args[@]}"} \
+          --tag "$ref" \
+          "$project_context_dir" < /dev/null >&2
+      fi
+    fi
+
+    prev_ref="$ref"
+  done
+}
+
+build() {
+  conf_load
+
+  local image_name="$default_image" image_given=false names_only=false
+  local requested_services=() svc i
+
+  while (($# > 0)); do
+    case "$1" in
+      --image)
+        image_name="${2:?--image takes an image name}"
+        image_given=true
+        shift 2
+        ;;
+      --service)
+        requested_services+=("${2:?--service takes a service name}")
+        shift 2
+        ;;
+      --names)
+        names_only=true
+        shift
+        ;;
+      *) die "usage: tools/ui build [--image <name>] [--service <name>]... [--names]" ;;
+    esac
+  done
+
+  if ((${#requested_services[@]} > 0)); then
+    expand_services "${requested_services[@]}"
+  fi
+
+  if [[ $image_given == true || ${#requested_services[@]} -eq 0 ]]; then
+    if [[ $names_only == true ]]; then
+      resolve_image "$image_name"
+    else
+      ensure_image "$image_name"
+    fi
+
+    for i in "${!resolved_chain_names[@]}"; do
+      printf '%-10s %s\n' "${resolved_chain_names[$i]}:" "${resolved_chain_refs[$i]}"
+    done
+  fi
+
+  if ((${#requested_services[@]} > 0)); then
+    for svc in "${expanded_services[@]}"; do
+      if [[ $names_only == true ]]; then
+        resolve_service_image "$svc"
+      else
+        ensure_service_image "$svc"
+      fi
+      printf '%-10s %s\n' "$svc:" "$service_image"
+    done
+  fi
+}
+
+# Succeeds only when an image reference has both the generated repository name for its
+# ui-sandbox.image kind (and image labels when present) and a 16-hex-character content tag.
+# User aliases in another repository or with a non-16-hex tag (such as local-tools:stable or
+# ui-sandbox-java-17:latest) never match and are always kept. Note: without a separate build
+# registry, a user-assigned 16-hex tag inside a generated ui-sandbox-* repository cannot be
+# distinguished from a generated tag; docs/images.md notes this limit.
+is_content_tagged_ref() {
+  local ref="$1" kind="$2" img_proj="${3:-}" img_name="${4:-}" img_svc="${5:-}" img_java="${6:-}"
+  local pattern="" repo tag
+
+  [[ $ref == *:* ]] || return 1
+  repo="${ref%:*}"
+  tag="${ref##*:}"
+  [[ $tag =~ ^[0-9a-f]{16}$ ]] || return 1
+
+  case "$kind" in
+    desktop) [[ $repo == ui-sandbox-desktop ]] ;;
+    java)
+      if [[ -n $img_java ]]; then
+        [[ $repo == "ui-sandbox-java-$img_java" ]]
+      else
+        pattern='^ui-sandbox-java-[0-9]+$'
+        [[ $repo =~ $pattern ]]
+      fi
+      ;;
+    project)
+      if [[ -n $img_proj && -n $img_name ]]; then
+        [[ $repo == "ui-sandbox-${img_proj}-image-${img_name}" ]]
+      else
+        pattern='^ui-sandbox-[a-z0-9][a-z0-9-]*-image-[a-z0-9][a-z0-9-]*$'
+        [[ $repo =~ $pattern ]]
+      fi
+      ;;
+    service)
+      if [[ -n $img_proj && -n $img_svc ]]; then
+        [[ $repo == "ui-sandbox-${img_proj}-service-${img_svc}" ]]
+      else
+        pattern='^ui-sandbox-[a-z0-9][a-z0-9-]*-service-[a-z0-9][a-z0-9-]*$'
+        [[ $repo =~ $pattern ]]
+      fi
+      ;;
+    sandbox) [[ $repo == ui-sandbox-sandbox ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+# Prints a line for each image of a sandbox on this machine, with what is to become of it
+# and why, its fields apart by tabs: the image, its size, its age, `keep` or `remove`, and
+# the reasons.
+#
+# An image is kept while something holds on to it: a container, of any sandbox and in any
+# state, that uses it; a kept image that is built on it; or this home's sources, which
+# describe it. An image that was not tagged by its contents, such as one named `latest`, is
+# no image this made, and is always kept.
+survey_images() {
+  local containers holders="" ref id size age kind base img_proj img_name img_svc img_java reasons
+  local image name state version listed i j changed
+  local current_images="" missing_context_images=" "
+  local img_refs=() img_ids=() img_sizes=() img_ages=() img_kinds=() img_bases=()
+  local img_projs=() img_names=() img_reasons=() img_kept=() img_depth=()
+
+  resolve_image desktop
+  current_images="$desktop_image "
+
+  while read -r version; do
+    resolve_image "java-$version"
+    current_images="$current_images$target_image "
+  done < <(java_versions)
+
+  if conf_has services; then
+    local svc svc_kind svc_dir
+    while IFS= read -r svc; do
+      svc_kind="$(conf_get "services.$svc.kind")"
+      [[ $svc_kind == directory ]] || continue
+      svc_dir="$(conf_get "services.$svc.directory")"
+      if [[ -f $root/$svc_dir/Dockerfile ]]; then
+        resolve_service_image "$svc"
+        current_images="$current_images$service_image "
+      fi
+    done < <(conf_list services)
+  fi
+
+  if conf_has images; then
+    local pimg resolved_pimg
+    while IFS= read -r pimg; do
+      # Resolve in a subshell so a missing context on this machine does not abort `images`.
+      if resolved_pimg="$(resolve_image "$pimg" 2> /dev/null && printf '%s\n' "$target_image")"; then
+        current_images="$current_images$resolved_pimg "
+      else
+        missing_context_images="$missing_context_images$pimg "
+      fi
+    done < <(conf_list images)
+  fi
+
+  containers="$(docker ps --all --quiet)"
+
+  if [[ -n $containers ]]; then
+    # shellcheck disable=SC2086
+    holders="$(docker container inspect --format '{{.Image}} {{.Name}} {{.State.Status}}' $containers)"
+  fi
+
+  listed="$(docker image ls --no-trunc --filter label=ui-sandbox.image \
+    --format '{{.Repository}}:{{.Tag}}{{"\t"}}{{.ID}}{{"\t"}}{{.Size}}{{"\t"}}{{.CreatedSince}}')"
+
+  while IFS=$'\t' read -r ref id size age; do
+    [[ -n $ref && $ref != *:\<none\> ]] || continue
+
+    kind="$(docker image inspect --format '{{index .Config.Labels "ui-sandbox.image"}}' "$ref")"
+    base="$(docker image inspect --format '{{index .Config.Labels "ui-sandbox.base"}}' "$ref")"
+    img_proj="$(docker image inspect --format '{{index .Config.Labels "ui-sandbox.project"}}' "$ref" 2> /dev/null || true)"
+    img_name="$(docker image inspect --format '{{index .Config.Labels "ui-sandbox.name"}}' "$ref" 2> /dev/null || true)"
+    img_svc="$(docker image inspect --format '{{index .Config.Labels "ui-sandbox.service"}}' "$ref" 2> /dev/null || true)"
+    img_java="$(docker image inspect --format '{{index .Config.Labels "ui-sandbox.java"}}' "$ref" 2> /dev/null || true)"
+
+    reasons=""
+    if ! is_content_tagged_ref "$ref" "$kind" "$img_proj" "$img_name" "$img_svc" "$img_java"; then
+      reasons="; not tagged by its contents"
+    fi
+
+    if [[ " $current_images" == *" $ref "* ]]; then
+      reasons="$reasons; this worktree's"
+    fi
+
+    if [[ $kind == project && $img_proj == "$project_name" && -n $img_name ]] \
+      && [[ $missing_context_images == *" $img_name "* ]]; then
+      reasons="$reasons; context missing here"
+    fi
+
+    while read -r image name state; do
+      if [[ -n $image && $image == "$id" ]]; then
+        reasons="$reasons; used by ${name#/} ($state)"
+      fi
+    done <<< "$holders"
+
+    img_refs+=("$ref")
+    img_ids+=("$id")
+    img_sizes+=("$size")
+    img_ages+=("$age")
+    img_kinds+=("$kind")
+    img_bases+=("$base")
+    img_projs+=("$img_proj")
+    img_names+=("$img_name")
+    img_reasons+=("$reasons")
+    if [[ -n $reasons ]]; then
+      img_kept+=(1)
+    else
+      img_kept+=(0)
+    fi
+    img_depth+=(0)
+  done <<< "$listed"
+
+  if ((${#img_refs[@]} == 0)); then
+    return 0
+  fi
+
+  # Propagate kept status down arbitrary project-image chains until fixed point.
+  changed=1
+  while ((changed == 1)); do
+    changed=0
+    for i in "${!img_refs[@]}"; do
+      if ((img_kept[i] == 0)); then
+        for j in "${!img_refs[@]}"; do
+          if ((img_kept[j] == 1)) && [[ ${img_bases[$j]} == "${img_refs[$i]}" ]]; then
+            img_kept[i]=1
+            changed=1
+            break
+          fi
+        done
+      fi
+    done
+  done
+
+  # Record every kept child that depends on each kept base, and compute chain depth so
+  # children are listed (and pruned) before the images they are built on.
+  for i in "${!img_refs[@]}"; do
+    if ((img_kept[i] == 1)); then
+      for j in "${!img_refs[@]}"; do
+        if ((img_kept[j] == 1)) && [[ ${img_bases[$j]} == "${img_refs[$i]}" ]]; then
+          img_reasons[i]="${img_reasons[$i]}; under ${img_refs[$j]}"
+        fi
+      done
+    fi
+
+    local cur_base="${img_bases[$i]}" d=0 hops=0 found_parent
+    while [[ -n $cur_base && $hops -lt 16 ]]; do
+      ((hops += 1))
+      found_parent=0
+      for j in "${!img_refs[@]}"; do
+        if [[ ${img_refs[$j]} == "$cur_base" ]]; then
+          ((d += 1))
+          cur_base="${img_bases[$j]}"
+          found_parent=1
+          break
+        fi
+      done
+      ((found_parent == 1)) || break
+    done
+    # Services sit at top priority (never bases); desktop sits at depth 0.
+    if [[ ${img_kinds[$i]} == service ]]; then
+      img_depth[i]=100
+    else
+      img_depth[i]=$d
+    fi
+  done
+
+  local max_d=0 cur_d
+  for i in "${!img_refs[@]}"; do
+    if ((img_depth[i] > max_d)); then
+      max_d=${img_depth[$i]}
+    fi
+  done
+
+  for ((cur_d = max_d; cur_d >= 0; cur_d--)); do
+    for i in "${!img_refs[@]}"; do
+      ((img_depth[i] == cur_d)) || continue
+      if ((img_kept[i] == 0)); then
+        printf '%s\t%s\t%s\t%s\t%s\n' "${img_refs[$i]}" "${img_sizes[$i]}" "${img_ages[$i]}" remove "nothing holds on to it"
+      else
+        printf '%s\t%s\t%s\t%s\t%s\n' "${img_refs[$i]}" "${img_sizes[$i]}" "${img_ages[$i]}" keep "${img_reasons[$i]#; }"
+      fi
+    done
+  done
+}
+
+images() {
+  conf_load
+
+  local ref size age verdict reasons
+
+  case "${1:-}" in
+    "")
+      printf '%-38s %8s  %-20s %s\n' image size made "held by"
+
+      while IFS=$'\t' read -r ref size age verdict reasons; do
+        printf '%-38s %8s  %-20s %s\n' "$ref" "$size" "$age" "$reasons"
+      done < <(survey_images)
+      ;;
+    prune)
+      while IFS=$'\t' read -r ref size age verdict reasons; do
+        if [[ $verdict == keep ]]; then
+          echo "kept:    $ref ($reasons)"
+        elif docker image rm "$ref" > /dev/null; then
+          echo "removed: $ref ($size)"
+        else
+          echo "kept:    $ref (Docker would not remove it)"
+        fi
+      done < <(survey_images)
+      ;;
+    *) die "usage: tools/ui images [prune]" ;;
+  esac
+}
+
+# Succeeds when a directory holds both swing-agent-plugin-api.jar and the agent's own
+# JAR (swing-agent.jar, or a single versioned jar beside the plugin API jar).
+has_built_agent() {
+  local dir="$1" jar count=0
+
+  [[ -d $dir && -f $dir/swing-agent-plugin-api.jar ]] || return 1
+
+  if [[ -f $dir/swing-agent.jar ]]; then
+    return 0
+  fi
+
+  for jar in "$dir"/*.jar; do
+    if [[ -f $jar && ${jar##*/} != swing-agent-plugin-api.jar ]]; then
+      ((count += 1))
+    fi
+  done
+
+  ((count == 1))
+}
+
+# Validates that the writable output mount stays physically inside the project root and
+# never overlaps the tool's home or its trusted directories, before creating or mounting it.
+prepare_output_dir() {
+  local real_out trusted component
+
+  real_out="$(resolve_physical_path "$out")"
+
+  if [[ $real_out != "$root"/* ]]; then
+    die "output directory $out resolves to $real_out, outside project root $root"
+  fi
+
+  if [[ $root != "$home" ]] && paths_overlap "$real_out" "$home"; then
+    die "output directory $out resolves to $real_out, which overlaps ui-sandbox home $home"
+  fi
+
+  for trusted in "$home/bin" "$home/lib" "$home/images" "$home/tools" "$home/swing-agent/agent/build/agent"; do
+    if paths_overlap "$real_out" "$trusted"; then
+      die "output directory $out resolves to $real_out, which overlaps trusted directory $trusted"
+    fi
+  done
+
+  for component in "$root/build" "$root/build/ui" "$out" "$out/logs" "$out/video" "$out/shots" "$out/data"; do
+    [[ ! -L $component ]] || die "output path $component must not be a symbolic link"
+    [[ ! -e $component || -d $component ]] || die "output path $component exists and is not a directory"
+  done
+
+  # Made here, by this user, before Docker is asked to mount it: Docker would make a missing
+  # directory as root. The container's user makes files in these, and never a directory.
+  mkdir -p "$real_out/logs" "$real_out/video" "$real_out/shots"
+
+  for component in "$real_out" "$real_out/logs" "$real_out/video" "$real_out/shots"; do
+    [[ ! -L $component ]] || die "output path $component must not be a symbolic link"
+  done
+
+  out="$real_out"
+}
+
+# Validates every recipe's host JDK path and appends deduplicated readonly bind mounts to
+# driver_mounts. Host JDKs are supported only on Linux hosts, from tarball installs (never
+# system packages under /usr/lib/jvm or over container/system directories).
+collect_host_jdk_mounts() {
+  local app host_jdk real_jdk host_os forbid seen=" "
+
+  conf_has apps || return 0
+
+  while IFS= read -r app; do
+    conf_has "apps.$app.java.host" || continue
+    host_jdk="$(conf_get "apps.$app.java.host")"
+    [[ -n $host_jdk ]] || continue
+
+    host_os="$(uname -s)"
+    case "$host_os" in
+      Linux) ;;
+      Darwin)
+        die "apps.$app.java.host: a JDK on a Mac is a macOS program, and can't run in the sandbox's Linux: name \"25\", or a Linux JDK in the project"
+        ;;
+      *)
+        die "apps.$app.java.host: a host JDK can only be mounted on Linux, not $host_os"
+        ;;
+    esac
+
+    [[ -d $host_jdk ]] || die "apps.$app.java.host: $host_jdk is not a directory"
+
+    real_jdk="$(resolve_physical_path "$host_jdk")"
+
+    if [[ $real_jdk == /usr/lib/jvm || $real_jdk == /usr/lib/jvm/* ]]; then
+      die "apps.$app.java.host: $real_jdk is a system package JDK (links into /etc, which the container lacks): use a tarball JDK such as mise's or Gradle's"
+    fi
+
+    if [[ $real_jdk == / ]]; then
+      die "apps.$app.java.host: / cannot be mounted as a host JDK"
+    fi
+
+    for forbid in /bin /boot /dev /etc /lib /lib32 /lib64 /libx32 /proc /root /run /sbin /sys /tmp /usr /var /sandbox /home/desktop /opt/java /opt/ui-sandbox /opt/swing-agent; do
+      if [[ $real_jdk == "$forbid" || $real_jdk == "$forbid"/* ]]; then
+        die "apps.$app.java.host: $real_jdk cannot be mounted over the container's own directory $forbid"
+      fi
+    done
+
+    if paths_overlap "$real_jdk" "$out"; then
+      die "apps.$app.java.host: $real_jdk overlaps the sandbox output directory $out"
+    fi
+
+    if [[ ! -x $real_jdk/bin/java || ! -f $real_jdk/release ]]; then
+      die "apps.$app.java.host: $real_jdk does not look like a JDK (expected bin/java and release)"
+    fi
+
+    if [[ $seen != *" $real_jdk "* ]]; then
+      seen="$seen$real_jdk "
+      driver_mounts+=(--mount "$(bind_mount_spec "$real_jdk" "$real_jdk" readonly)")
+    fi
+  done < <(conf_list apps)
+}
+
+# Starts the desktop's container on a network of its own, and waits until it is ready.
+# Mounts the Swing driver (lib/swing) and agent JARs read-only from the tool's home, never
+# from the project root.
+start_desktop() {
+  local size="$1" image="$2" chain="$3"
+  local screen=() driver_mounts=() swing_dir agent_dir attempt
+
+  conf_load
+
+  if [[ -n $size ]]; then
+    [[ $size =~ ^([1-9][0-9]*)x([1-9][0-9]*)$ ]] || die "--size takes <width>x<height>, not '$size'"
+
+    screen=(--env "SCREEN_WIDTH=${BASH_REMATCH[1]}" --env "SCREEN_HEIGHT=${BASH_REMATCH[2]}")
+  fi
+
+  swing_dir="$home/lib/swing"
+  [[ -d $swing_dir ]] || die "the Swing driver is missing from $swing_dir"
+  driver_mounts+=(--mount "$(bind_mount_spec "$swing_dir" /opt/ui-sandbox/swing readonly)")
+
+  if [[ -f $home/lib/ui-sandbox/VERSION ]]; then
+    agent_dir="$home/lib/swing-agent/agent"
+    has_built_agent "$agent_dir" \
+      || die "the Swing agent is missing from $agent_dir (expected both the agent JAR and swing-agent-plugin-api.jar)"
+    driver_mounts+=(--mount "$(bind_mount_spec "$agent_dir" /opt/swing-agent readonly)")
+  else
+    agent_dir="$home/swing-agent/agent/build/agent"
+    if has_built_agent "$agent_dir"; then
+      driver_mounts+=(--mount "$(bind_mount_spec "$agent_dir" /opt/swing-agent readonly)")
+    else
+      note "the Swing agent is not built: run 'mise exec -- ./gradlew :swing-agent:agent:agentInstall', then 'tools/ui down' and 'tools/ui up' to mount it"
+    fi
+  fi
+
+  prepare_output_dir
+  collect_host_jdk_mounts
+
+  # What an earlier sandbox of this worktree left, if it did not end with `down`.
+  remove "$sandbox"
+
+  docker network create --label "$label=$sandbox" --label "ui-sandbox.root=$root" \
+    --label "ui-sandbox.project=$project_name" "$network" > /dev/null
+
+  # The tokens reach Docker in its environment, and are in no command line.
+  #
+  # - The project root is read-only, at its own path: the application runs from the host's
+  #   build output as it is, and can change nothing of it.
+  # - The Swing driver and agent JARs are mounted read-only from the tool's home, never
+  #   from the project.
+  # - Only noVNC and the relay of `mcp` are published, on the loopback, on ports Docker
+  #   chooses. noVNC is view-only: whoever watches can't click or type. The relay runs only
+  #   once `mcp` asks for it, and leads only to an application's MCP server.
+  # - The application reaches a server on this machine as host.docker.internal.
+  DESKTOP_CONTROL_TOKEN="$(token)" SWING_AGENT_TOKEN="$(token)" VNC_PASSWORD="$(token | cut -c 1-8)" \
+    docker run --detach --name "$desktop" --hostname desktop \
+    --network "$network" --network-alias desktop \
+    --add-host host.docker.internal:host-gateway \
+    --label "$label=$sandbox" --label "ui-sandbox.root=$root" \
+    --label "ui-sandbox.project=$project_name" --label ui-sandbox.role=desktop \
+    --label "ui-sandbox.images=$chain" --label "ui-sandbox.version=$ui_version" \
+    --publish 127.0.0.1::6080 \
+    --publish "127.0.0.1::$mcp_relay_port" \
+    --mount "$(bind_mount_spec "$root" "$root" readonly)" \
+    --mount "$(bind_mount_spec "$out" "$out" rw)" \
+    "${driver_mounts[@]}" \
+    --env "DESKTOP_OUT_DIR=$out" \
+    --env DESKTOP_CONTROL=on --env DESKTOP_CONTROL_TOKEN \
+    --env DESKTOP_VNC=view --env VNC_PASSWORD \
+    --env SWING_AGENT_TOKEN \
+    ${screen[@]+"${screen[@]}"} \
+    "$image" > /dev/null
+
+  for attempt in $(seq 1 120); do
+    if docker exec "$desktop" desktop-ready > /dev/null 2>&1; then
+      break
+    fi
+
+    if ! is_running "$desktop"; then
+      docker logs --tail 40 "$desktop" >&2 || true
+      die "the desktop's container ended while it was starting"
+    fi
+
+    ((attempt < 120)) || die "the desktop was not ready after 60 s: see 'tools/ui logs'"
+
+    sleep 0.5
+  done
+
+  # The container's user has uid 1000. Where this user has another, the directories are
+  # opened to it, and stay this user's: what the container writes there this user can read,
+  # and can remove.
+  if ! docker exec "$desktop" test -w "$out/logs"; then
+    chmod a+rwx "$out" "$out/logs" "$out/video" "$out/shots"
+
+    docker exec "$desktop" test -w "$out/logs" || die "the container's user can't write to $out"
+  fi
+
+  # Remove any fresh-dir data left behind by an earlier crashed sandbox (owned by container uid).
+  docker exec "$desktop" rm -rf "$out/data" 2> /dev/null || true
+}
+
+# Prints the image name (the last entry in ui-sandbox.images) that the running desktop uses.
+running_image_name() {
+  local chain
+
+  chain="$(docker container inspect --format '{{index .Config.Labels "ui-sandbox.images"}}' "$desktop" 2> /dev/null)" || chain=""
+  echo "${chain##*,}"
+}
+
+# Validates and creates the host-only state directory build/ui/.host/<sandbox>/ outside
+# every container's writable mount, before storing kept service files or MCP settings there.
+prepare_host_state_dir() {
+  local real_host real_out trusted component
+
+  real_host="$(resolve_physical_path "$host_state")"
+  real_out="$(resolve_physical_path "$out")"
+
+  if [[ $real_host != "$root"/* ]]; then
+    die "host state directory $host_state resolves to $real_host, outside project root $root"
+  fi
+
+  if paths_overlap "$real_host" "$real_out"; then
+    die "host state directory $host_state overlaps container-writable output directory $out"
+  fi
+
+  if [[ $root != "$home" ]] && paths_overlap "$real_host" "$home"; then
+    die "host state directory $host_state resolves to $real_host, which overlaps ui-sandbox home $home"
+  fi
+
+  for trusted in "$home/bin" "$home/lib" "$home/images" "$home/tools" "$home/swing-agent/agent/build/agent"; do
+    if paths_overlap "$real_host" "$trusted"; then
+      die "host state directory $host_state resolves to $real_host, which overlaps trusted directory $trusted"
+    fi
+  done
+
+  for component in "$root/build" "$root/build/ui" "$root/build/ui/.host" "$host_state" "$host_state/services" "$host_state/mcp"; do
+    [[ ! -L $component ]] || die "host state path $component must not be a symbolic link"
+    [[ ! -e $component || -d $component ]] || die "host state path $component exists and is not a directory"
+  done
+
+  mkdir -p "$real_host" "$real_host/mcp" "$real_host/services"
+  chmod 0755 "$root/build/ui/.host" "$real_host" "$real_host/mcp" 2> /dev/null || true
+  chmod 0700 "$real_host/services" 2> /dev/null || true
+
+  for component in "$real_host" "$real_host/services" "$real_host/mcp"; do
+    [[ ! -L $component ]] || die "host state path $component must not be a symbolic link"
+  done
+
+  host_state="$real_host"
+}
+
+# Verifies that $host_state and a path under $host_state have no symbolic links at or above
+# them inside $root, stay physically inside $host_state, and never overlap $out.
+assert_safe_host_state_path() {
+  local target="$1" real_host real_out real_target rel cur seg
+
+  real_host="$(resolve_physical_path "$host_state")"
+  real_out="$(resolve_physical_path "$out")"
+  [[ $real_host == "$root"/* ]] || die "host state directory $host_state resolves outside $root"
+  ! paths_overlap "$real_host" "$real_out" || die "host state directory $host_state overlaps $out"
+
+  for cur in "$root/build" "$root/build/ui" "$root/build/ui/.host" "$host_state"; do
+    [[ ! -L $cur ]] || die "path $cur must not be a symbolic link"
+  done
+
+  real_target="$(resolve_physical_path "$target")"
+  [[ $real_target == "$real_host" || $real_target == "$real_host"/* ]] \
+    || die "path $target resolves outside $host_state"
+
+  rel="${target#"$host_state"}"
+  rel="${rel#/}"
+  cur="$host_state"
+  while [[ -n $rel ]]; do
+    if [[ $rel == */* ]]; then
+      seg="${rel%%/*}"
+      rel="${rel#*/}"
+    else
+      seg="$rel"
+      rel=""
+    fi
+    [[ -n $seg ]] || continue
+    cur="$cur/$seg"
+    [[ ! -L $cur ]] || die "path $cur must not be a symbolic link"
+  done
+}
+
+# Prints the verified full container ID of this sandbox's owned service container for <svc>
+# (matching ui-sandbox.sandbox, ui-sandbox.root, ui-sandbox.role=service, and
+# ui-sandbox.service=<svc>). Prints nothing if none exists. Fails if a container with the
+# expected name exists without matching ownership labels, so unrelated user containers are
+# never touched.
+find_owned_service_container() {
+  local svc="$1" cname="$sandbox-service-$svc" listed id
+  local lbl_sandbox lbl_root lbl_role lbl_service
+
+  listed="$(
+    docker ps --all --no-trunc --quiet \
+      --filter "label=$label=$sandbox" \
+      --filter "label=ui-sandbox.root=$root" \
+      --filter "label=ui-sandbox.role=service" \
+      --filter "label=ui-sandbox.service=$svc"
+  )" || die "Docker did not list containers for service $svc"
+
+  if [[ -n $listed ]]; then
+    for id in $listed; do
+      lbl_sandbox="$(docker container inspect --format '{{index .Config.Labels "ui-sandbox.sandbox"}}' "$id" 2> /dev/null || true)"
+      lbl_root="$(docker container inspect --format '{{index .Config.Labels "ui-sandbox.root"}}' "$id" 2> /dev/null || true)"
+      lbl_role="$(docker container inspect --format '{{index .Config.Labels "ui-sandbox.role"}}' "$id" 2> /dev/null || true)"
+      lbl_service="$(docker container inspect --format '{{index .Config.Labels "ui-sandbox.service"}}' "$id" 2> /dev/null || true)"
+      if [[ $lbl_sandbox == "$sandbox" && $lbl_root == "$root" && $lbl_role == service && $lbl_service == "$svc" ]]; then
+        printf '%s\n' "$id"
+        return 0
+      fi
+    done
+  fi
+
+  if docker container inspect "$cname" > /dev/null 2>&1; then
+    die "container $cname exists, but its labels do not match this sandbox's service $svc: refusing to touch it"
+  fi
+}
+
+# Copies any kept files into a created service container (by ID) before it starts.
+service_copy_keep_in() {
+  local svc="$1" cid="$2" keep_path host_keep
+
+  conf_has "services.$svc.keep" || return 0
+  prepare_host_state_dir
+
+  while IFS= read -r keep_path; do
+    [[ -n $keep_path ]] || continue
+    host_keep="$host_state/services/$svc/keep/${keep_path#/}"
+    assert_safe_host_state_path "$host_keep"
+
+    if [[ ! -L $host_keep && -f $host_keep && -s $host_keep ]]; then
+      docker cp --quiet "$host_keep" "$cid:$keep_path" \
+        || die "Docker did not copy kept file $host_keep into $cid:$keep_path"
+    fi
+  done < <(conf_list "services.$svc.keep")
+}
+
+# Copies the listed container file paths out of a service container (by ID) through a private
+# staging path under build/ui/.host/<sandbox>/, accepting only a regular non-symlink file
+# before replacing the previous kept copy atomically.
+# Mode is `strict` (report error and return 1) or `warn` (emit a note and continue).
+service_copy_keep_paths_out() {
+  local svc="$1" cid="$2" mode="$3"
+  shift 3
+  local keep_path host_keep host_dir stage_dir stage_file
+
+  (($# > 0)) || return 0
+  prepare_host_state_dir
+
+  for keep_path in "$@"; do
+    [[ -n $keep_path ]] || continue
+    if [[ $keep_path != /* || $keep_path == / || $keep_path == *$'\n'* || $keep_path == *$'\r'* || "/$keep_path/" == *"/../"* ]]; then
+      if [[ $mode == warn ]]; then
+        note "ignoring invalid kept path for service $svc: $keep_path"
+        continue
+      fi
+      note "invalid kept path for service $svc: $keep_path"
+      return 1
+    fi
+
+    host_keep="$host_state/services/$svc/keep/${keep_path#/}"
+    host_dir="${host_keep%/*}"
+    assert_safe_host_state_path "$host_keep"
+
+    stage_dir="$(umask 077 && mktemp -d "$host_state/.stage-XXXXXX")"
+    stage_file="$stage_dir/item"
+
+    if ! docker cp --quiet "$cid:$keep_path" "$stage_file"; then
+      rm -rf "$stage_dir"
+      if [[ $mode == warn ]]; then
+        note "could not copy kept file $keep_path out of service $svc ($cid)"
+        continue
+      fi
+      note "Docker did not copy kept file $keep_path out of service $svc ($cid)"
+      return 1
+    fi
+
+    if [[ -L $stage_file || ! -f $stage_file ]]; then
+      rm -rf "$stage_dir"
+      if [[ $mode == warn ]]; then
+        note "refused kept path $keep_path from service $svc: not a regular file"
+        continue
+      fi
+      note "kept path $keep_path from service $svc is not a regular file"
+      return 1
+    fi
+
+    mkdir -p "$host_dir"
+    assert_safe_host_state_path "$host_keep"
+    chmod 0600 "$stage_file"
+    mv -f "$stage_file" "$host_keep"
+    rm -rf "$stage_dir"
+  done
+}
+
+# Copies a service's configured kept files out of container ID $cid.
+service_copy_keep_out() {
+  local svc="$1" cid="$2" mode="${3:-strict}"
+  local paths=() keep_path
+
+  conf_has "services.$svc.keep" || return 0
+
+  while IFS= read -r keep_path; do
+    [[ -n $keep_path ]] || continue
+    paths+=("$keep_path")
+  done < <(conf_list "services.$svc.keep")
+
+  service_copy_keep_paths_out "$svc" "$cid" "$mode" ${paths[@]+"${paths[@]}"}
+}
+
+# Copies kept files recorded in a container's ui-sandbox.keep JSON array label out of $cid.
+service_copy_recorded_keep_out() {
+  local svc="$1" cid="$2" keep_json="$3" mode="${4:-warn}"
+  local tmp paths=() keep_path
+
+  [[ -n $keep_json && $keep_json != "[]" ]] || return 0
+
+  if ! command -v python3 > /dev/null 2>&1; then
+    note "could not parse recorded keep paths for service $svc: python3 is not on PATH"
+    return 0
+  fi
+
+  tmp="$(umask 077 && mktemp)"
+  if ! python3 -I -c '
+import json, sys
+items = json.loads(sys.argv[1])
+if not isinstance(items, list):
+    sys.exit(1)
+out = sys.stdout.buffer
+for item in items:
+    if isinstance(item, str) and item:
+        out.write(item.encode("utf-8"))
+        out.write(b"\x00")
+out.flush()
+' "$keep_json" > "$tmp" 2> /dev/null; then
+    rm -f "$tmp"
+    note "could not parse recorded keep paths for service $svc"
+    return 0
+  fi
+
+  while IFS= read -r -d '' keep_path; do
+    paths+=("$keep_path")
+  done < "$tmp"
+  rm -f "$tmp"
+
+  if ((${#paths[@]} > 0)); then
+    service_copy_keep_paths_out "$svc" "$cid" "$mode" "${paths[@]}"
+  fi
+}
+
+# Waits until a service container (by ID) satisfies its configured ready check (log line
+# since start or TCP port reachable from the desktop container). Returns 1 on early exit or
+# timeout so callers can roll back newly started unready containers.
+wait_service_ready() {
+  local svc="$1" cid="$2" since="$3"
+  local ready_kind ready_seconds max_attempts attempt ready_log ready_port alias
+
+  ready_kind="$(conf_get "services.$svc.ready.kind")"
+  [[ -n $ready_kind ]] || return 0
+
+  ready_seconds="$(conf_get "services.$svc.ready.seconds")"
+  ready_seconds="${ready_seconds:-60}"
+  max_attempts=$((ready_seconds * 2))
+  alias="$(conf_get "services.$svc.alias")"
+
+  if [[ $ready_kind == log ]]; then
+    ready_log="$(conf_get "services.$svc.ready.log")"
+  else
+    ready_port="$(conf_get "services.$svc.ready.port")"
+  fi
+
+  for attempt in $(seq 1 "$max_attempts"); do
+    if [[ $ready_kind == log ]]; then
+      if docker logs --since "$since" "$cid" 2>&1 | grep -Fq -- "$ready_log"; then
+        return 0
+      fi
+    else
+      if docker exec "$desktop" timeout 2 bash -c 'exec 3<>"/dev/tcp/$1/$2"' bash "$alias" "$ready_port" 2> /dev/null; then
+        return 0
+      fi
+    fi
+
+    if ! is_running "$cid"; then
+      docker logs --tail 20 "$cid" >&2 || true
+      note "service $svc ended while starting"
+      return 1
+    fi
+
+    if ((attempt >= max_attempts)); then
+      docker logs --tail 20 "$cid" >&2 || true
+      note "service $svc was not ready after ${ready_seconds} s"
+      return 1
+    fi
+
+    sleep 0.5
+  done
+}
+
+# Encodes a list of strings as a single-line JSON array for container labels.
+json_string_array() {
+  python3 -I - "$@" <<'PY'
+import json, sys
+print(json.dumps(sys.argv[1:], ensure_ascii=False, separators=(",", ":")))
+PY
+}
+
+# Starts each requested service not already running, verifies readiness for both newly started
+# and already-running owned services, rolls back newly started containers that fail readiness,
+# and copies kept files out after each becomes ready.
+start_services() {
+  local svc container cid alias svc_plat
+  local create_args=() env_file_lines=() mount_sources=() mount_targets=() keep_paths=()
+  local check_svcs=() check_cids=() check_times=() check_created=()
+  local i j spec var val real_src since env_file="" keep_json create_rc=0
+
+  expand_services "$@"
+
+  for svc in "${expanded_services[@]}"; do
+    container="$sandbox-service-$svc"
+    cid="$(find_owned_service_container "$svc")"
+
+    if [[ -n $cid ]] && is_running "$cid"; then
+      since="$(docker inspect --type container --format '{{.State.StartedAt}}' "$cid" 2> /dev/null || true)"
+      if [[ -z $since || $since == "0001-01-01T00:00:00Z" ]]; then
+        since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      fi
+      check_svcs+=("$svc")
+      check_cids+=("$cid")
+      check_times+=("$since")
+      check_created+=(0)
+      continue
+    fi
+
+    ensure_service_image "$svc"
+
+    if [[ -n $cid ]]; then
+      docker rm --force --volumes "$cid" > /dev/null \
+        || die "Docker did not remove stopped service container $cid for $svc"
+    fi
+
+    alias="$(conf_get "services.$svc.alias")"
+    svc_plat="$(conf_get "services.$svc.platform")"
+
+    mount_sources=()
+    mount_targets=()
+    env_file_lines=()
+    local multiline_env_args=()
+    keep_paths=()
+
+    if ((${#conf_keys[@]} > 0)); then
+      for i in "${!conf_keys[@]}"; do
+        case "${conf_keys[$i]}" in
+          "services.$svc.mounts.source") mount_sources+=("${conf_vals[$i]}") ;;
+          "services.$svc.mounts.target") mount_targets+=("${conf_vals[$i]}") ;;
+          "services.$svc.keep") keep_paths+=("${conf_vals[$i]}") ;;
+          "services.$svc.env")
+            spec="${conf_vals[$i]}"
+            var="${spec%%=*}"
+            val="${spec#*=}"
+            if [[ $val == *$'\n'* || $val == *$'\r'* ]]; then
+              multiline_env_args+=(--env "$var=$val")
+            else
+              env_file_lines+=("$var=$val")
+            fi
+            ;;
+        esac
+      done
+    fi
+
+    keep_json="$(json_string_array ${keep_paths[@]+"${keep_paths[@]}"})"
+
+    create_args=(
+      --name "$container"
+      --hostname "$alias"
+      --network "$network"
+      --network-alias "$alias"
+      --label "$label=$sandbox"
+      --label "ui-sandbox.root=$root"
+      --label "ui-sandbox.project=$project_name"
+      --label "ui-sandbox.role=service"
+      --label "ui-sandbox.service=$svc"
+      --label "ui-sandbox.keep=$keep_json"
+    )
+
+    if [[ -n $svc_plat ]]; then
+      create_args+=(--platform "$service_platform")
+    fi
+
+    if ((${#multiline_env_args[@]} > 0)); then
+      create_args+=("${multiline_env_args[@]}")
+    fi
+
+    if ((${#mount_sources[@]} > 0)); then
+      for i in "${!mount_sources[@]}"; do
+        real_src="$(resolve_physical_path "$root/${mount_sources[$i]}")"
+        [[ $real_src == "$root" || $real_src == "$root"/* ]] \
+          || die "services.$svc.mounts: '${mount_sources[$i]}' leaves the project"
+        [[ -e $real_src ]] || die "services.$svc.mounts: $real_src does not exist"
+        create_args+=(--mount "$(bind_mount_spec "$real_src" "${mount_targets[$i]}" readonly)")
+      done
+    fi
+
+    env_file=""
+    if ((${#env_file_lines[@]} > 0)); then
+      env_file="$(umask 077 && mktemp)"
+      printf '%s\n' "${env_file_lines[@]}" > "$env_file"
+      create_args+=(--env-file "$env_file")
+    fi
+
+    create_rc=0
+    cid="$(docker create "${create_args[@]}" "$service_image")" || create_rc=$?
+    [[ -z $env_file ]] || rm -f "$env_file"
+    ((create_rc == 0)) || exit "$create_rc"
+    cid="${cid%%$'\n'*}"
+    [[ -n $cid ]] || die "Docker did not return a container ID when creating service $svc"
+
+    service_copy_keep_in "$svc" "$cid"
+
+    docker start "$cid" > /dev/null
+    since="$(docker inspect --type container --format '{{.State.StartedAt}}' "$cid" 2> /dev/null || true)"
+    if [[ -z $since || $since == "0001-01-01T00:00:00Z" ]]; then
+      since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    fi
+
+    check_svcs+=("$svc")
+    check_cids+=("$cid")
+    check_times+=("$since")
+    check_created+=(1)
+  done
+
+  if ((${#check_svcs[@]} > 0)); then
+    for i in "${!check_svcs[@]}"; do
+      svc="${check_svcs[$i]}"
+      cid="${check_cids[$i]}"
+      if ! wait_service_ready "$svc" "$cid" "${check_times[$i]}"; then
+        for ((j = i; j < ${#check_svcs[@]}; j++)); do
+          if ((check_created[j] == 1)); then
+            docker rm --force --volumes "${check_cids[$j]}" > /dev/null 2>&1 || true
+          fi
+        done
+        exit 1
+      fi
+      if ! service_copy_keep_out "$svc" "$cid" strict; then
+        for ((j = i; j < ${#check_svcs[@]}; j++)); do
+          if ((check_created[j] == 1)); then
+            docker rm --force --volumes "${check_cids[$j]}" > /dev/null 2>&1 || true
+          fi
+        done
+        exit 1
+      fi
+    done
+  fi
+}
+
+service_cmd() {
+  local sub="${1:-}" svc cid since keep_json
+  local restarted_svcs=() restarted_cids=() restarted_times=() i
+  local lines="" follow=()
+
+  conf_load
+
+  case "$sub" in
+    start)
+      shift
+      (($# >= 1)) || die "usage: tools/ui service start <name>..."
+      expand_services "$@"
+      require_up
+      start_services "$@"
+      ;;
+    stop)
+      shift
+      (($# >= 1)) || die "usage: tools/ui service stop <name>..."
+      expand_services "$@"
+      for svc in "${expanded_services[@]}"; do
+        cid="$(find_owned_service_container "$svc")"
+        [[ -n $cid ]] || continue
+        if is_running "$cid"; then
+          keep_json="$(docker container inspect --format '{{index .Config.Labels "ui-sandbox.keep"}}' "$cid" 2> /dev/null || true)"
+          if [[ -n $keep_json ]]; then
+            service_copy_recorded_keep_out "$svc" "$cid" "$keep_json" warn
+          else
+            service_copy_keep_out "$svc" "$cid" warn
+          fi
+        fi
+        docker rm --force --volumes "$cid" > /dev/null \
+          || die "Docker did not remove service container $cid for $svc"
+      done
+      ;;
+    restart)
+      shift
+      (($# >= 1)) || die "usage: tools/ui service restart <name>..."
+      expand_services "$@"
+      require_up
+      for svc in "${expanded_services[@]}"; do
+        cid="$(find_owned_service_container "$svc")"
+        if [[ -z $cid ]]; then
+          die "service $svc is not created: run 'tools/ui service start $svc' first"
+        fi
+        docker restart "$cid" > /dev/null
+        since="$(docker inspect --type container --format '{{.State.StartedAt}}' "$cid" 2> /dev/null || true)"
+        if [[ -z $since || $since == "0001-01-01T00:00:00Z" ]]; then
+          since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        fi
+        restarted_svcs+=("$svc")
+        restarted_cids+=("$cid")
+        restarted_times+=("$since")
+      done
+
+      if ((${#restarted_svcs[@]} > 0)); then
+        for i in "${!restarted_svcs[@]}"; do
+          svc="${restarted_svcs[$i]}"
+          cid="${restarted_cids[$i]}"
+          wait_service_ready "$svc" "$cid" "${restarted_times[$i]}" || exit 1
+          service_copy_keep_out "$svc" "$cid" strict || exit 1
+        done
+      fi
+      ;;
+    logs)
+      shift
+      (($# >= 1)) || die "usage: tools/ui service logs <name> [--tail <lines>] [--follow]"
+      svc="$1"
+      shift
+      conf_has "services.$svc.kind" || die "no service named '$svc' in ui-sandbox.json"
+      [[ $(conf_get "services.$svc.kind") != group ]] \
+        || die "service '$svc' is a group: name one of its services"
+      while (($# > 0)); do
+        case "$1" in
+          --tail)
+            lines="${2:?--tail takes a number of lines}"
+            shift 2
+            ;;
+          --follow | -f)
+            follow=(-f)
+            shift
+            ;;
+          *) die "usage: tools/ui service logs <name> [--tail <lines>] [--follow]" ;;
+        esac
+      done
+      cid="$(find_owned_service_container "$svc")"
+      [[ -n $cid ]] || die "service $svc has no container in this sandbox"
+      docker logs --tail "${lines:-all}" ${follow[@]+"${follow[@]}"} "$cid"
+      ;;
+    *)
+      die "usage: tools/ui service start|stop|restart <name>... | service logs <name> [--tail <lines>] [--follow]"
+      ;;
+  esac
+}
+
+up() {
+  conf_load
+
+  local size="" image_name="$default_image" image_given=false
+  local word separated=false running_name
+  local application=() requested_services=()
+
+  while (($# > 0)); do
+    case "$1" in
+      --size)
+        size="${2:?--size takes <width>x<height>}"
+        shift 2
+        ;;
+      --image)
+        image_name="${2:?--image takes an image name}"
+        image_given=true
+        shift 2
+        ;;
+      --service)
+        requested_services+=("${2:?--service takes a service name}")
+        shift 2
+        ;;
+      --app)
+        shift
+        application=("$@")
+        break
+        ;;
+      *) die "usage: tools/ui up [--size <width>x<height>] [--image <name>] [--service <name>]... [--app <name> [<option>...] [-- <command...>]]" ;;
+    esac
+  done
+
+  validate_image_name "$image_name"
+
+  if ((${#requested_services[@]} > 0)); then
+    expand_services "${requested_services[@]}"
+  fi
+
+  # Asked before anything is started: a mistake here should cost nothing.
+  if ((${#application[@]} > 0)); then
+    [[ -n ${application[0]:-} ]] || die "usage: tools/ui up --app <name> [<option>...] [-- <command...>]"
+  fi
+
+  if is_running "$desktop"; then
+    running_name="$(running_image_name)"
+    if [[ $image_given == true && -n $running_name && $running_name != "$image_name" ]]; then
+      die "the sandbox runs $running_name, not $image_name: 'tools/ui down', then 'tools/ui up --image $image_name'"
+    fi
+
+    note "the sandbox is already up"
+
+    local base_name running_base_ref
+    base_name="$(base_image_of_name "${running_name:-$image_name}")"
+    running_base_ref="$(running_base_image "$(running_image)")"
+    resolve_image "$base_name"
+
+    if [[ $running_base_ref != "$target_image" ]]; then
+      note "it runs $(image_and_base "$(running_image)"), and the sources now describe $target_image: 'tools/ui down' and 'tools/ui up' start that one"
+    fi
+  else
+    ensure_image "$image_name"
+    start_desktop "$size" "$target_image" "$target_chain"
+  fi
+
+  if ((${#requested_services[@]} > 0)); then
+    start_services "${requested_services[@]}"
+  fi
+
+  if ((${#application[@]} > 0)); then
+    sandbox_app_start "${application[@]}" >&2
+  fi
+
+  status
+}
+
+down() {
+  local left fresh=false cid svc lbl_sandbox lbl_root lbl_role keep_json keep_dir desktop_id=""
+
+  while (($# > 0)); do
+    case "$1" in
+      --fresh)
+        fresh=true
+        shift
+        ;;
+      *) die "usage: tools/ui down [--fresh]" ;;
+    esac
+  done
+
+  desktop_id="$(docker inspect --type container --format '{{.Id}}' "$desktop" 2> /dev/null || true)"
+
+  # Copy kept files out of every running owned service using the keep paths recorded on its
+  # container labels at launch, never reading ui-sandbox.json so a broken config never blocks
+  # teardown.
+  while IFS=$'\t' read -r cid svc; do
+    [[ -n $cid && -n $svc ]] || continue
+    lbl_sandbox="$(docker container inspect --format '{{index .Config.Labels "ui-sandbox.sandbox"}}' "$cid" 2> /dev/null || true)"
+    lbl_root="$(docker container inspect --format '{{index .Config.Labels "ui-sandbox.root"}}' "$cid" 2> /dev/null || true)"
+    lbl_role="$(docker container inspect --format '{{index .Config.Labels "ui-sandbox.role"}}' "$cid" 2> /dev/null || true)"
+    [[ $lbl_sandbox == "$sandbox" && $lbl_root == "$root" && $lbl_role == service ]] || continue
+    if is_running "$cid"; then
+      keep_json="$(docker container inspect --format '{{index .Config.Labels "ui-sandbox.keep"}}' "$cid" 2> /dev/null || true)"
+      if [[ -n $keep_json && $keep_json != "[]" ]]; then
+        service_copy_recorded_keep_out "$svc" "$cid" "$keep_json" warn
+      fi
+    fi
+  done < <(
+    docker ps --all --no-trunc \
+      --filter "label=$label=$sandbox" \
+      --filter "label=ui-sandbox.root=$root" \
+      --filter "label=ui-sandbox.role=service" \
+      --format '{{.ID}}{{"\t"}}{{.Label "ui-sandbox.service"}}' 2> /dev/null || true
+  )
+
+  if is_running "$desktop"; then
+    # A video that is still running is finished first, so that its file is whole. Then the
+    # applications, each the way a person would end it, and not with the container.
+    docker exec "$desktop" video-stop > /dev/null 2>&1 || true
+    docker exec "$desktop" "$swing_driver_bin/sandbox-app" stop --all || note "an application did not stop, and goes with the container"
+    docker exec "$desktop" rm -rf "$out/data" 2> /dev/null || true
+
+    # Where the container's user is not this user, what it wrote is opened to this one,
+    # to change and to remove.
+    if [[ -n $(find "$out" ! -user "$(id -u)" -print -quit 2> /dev/null) ]]; then
+      docker exec "$desktop" chmod -R a+rwX "$out" > /dev/null 2>&1 || true
+    fi
+  fi
+
+  remove "$sandbox"
+
+  local id_pattern='^[0-9a-fA-F]{64}$'
+  if [[ $desktop_id =~ $id_pattern ]] && command -v systemctl > /dev/null 2>&1; then
+    systemctl --user stop "ui-sandbox-watch-${desktop_id:0:16}.service" 2> /dev/null || true
+  fi
+
+  # Asked again, so that down says the sandbox is gone only when Docker has none of it.
+  left="$(holdings "$sandbox")"
+
+  [[ -z $left ]] || die "Docker still has, of $sandbox: ${left//$'\n'/, }"
+
+  if [[ $fresh == true && -d $host_state/services && ! -L $host_state/services ]]; then
+    assert_safe_host_state_path "$host_state/services"
+    for keep_dir in "$host_state"/services/*/keep; do
+      [[ -e $keep_dir || -L $keep_dir ]] || continue
+      assert_safe_host_state_path "$keep_dir"
+      rm -rf "$keep_dir"
+    done
+  fi
+
+  echo "down: $sandbox"
+}
+
+# Succeeds unless Docker confirms the sandbox's desktop is absent or stopped, or its owner
+# directory no longer exists. An inspection failure aborts sweep instead of counting as
+# absence, and a running desktop whose worktree predates ui-sandbox.json is kept.
+alive() {
+  local container="$1-desktop" containers running owner
+
+  containers="$(docker ps --all --filter "label=$label=$1" --format '{{.Names}}')" \
+    || die "Docker did not list the containers of $1"
+
+  if ! grep -Fxq -- "$container" <<< "$containers"; then
+    return 1
+  fi
+
+  running="$(docker inspect --type container --format '{{.State.Running}}' "$container")" \
+    || die "Docker did not inspect $container"
+
+  case "$running" in
+    true) ;;
+    false) return 1 ;;
+    *) die "Docker reported an unexpected state for $container: '$running'" ;;
+  esac
+
+  owner="$(docker inspect --type container --format '{{index .Config.Labels "ui-sandbox.root"}}' "$container")" \
+    || die "Docker did not inspect $container"
+
+  [[ -n $owner ]] || return 0
+
+  [[ -d $owner ]]
+}
+
+sweep() {
+  local all=false name found
+
+  case "${1:-}" in
+    "") ;;
+    --all) all=true ;;
+    *) die "usage: tools/ui sweep [--all]" ;;
+  esac
+
+  found="$(sandboxes)" || die "Docker did not list the sandboxes"
+
+  for name in $found; do
+    if [[ $all == false ]] && alive "$name"; then
+      echo "kept: $name"
+      continue
+    fi
+
+    remove "$name"
+
+    echo "removed: $name"
+  done
+}
+
+# Prints the address of the page that shows the desktop. The password is after the `#`,
+# which a browser keeps to itself: the page reads it, and the server is never sent it.
+# By default VNC is view-only so a stray click never disturbs what drives the display;
+# --control turns input on in the running desktop, and --view turns it back off.
+watch() {
+  local mode="current" address password view_only said
+
+  case "${1:-}" in
+    "") ;;
+    --control) mode="control" ;;
+    --view) mode="view" ;;
+    --share) mode="share" ;;
+    *) die "usage: tools/ui watch [--control | --view | --share]" ;;
+  esac
+
+  (($# <= 1)) || die "usage: tools/ui watch [--control | --view | --share]"
+
+  require_up
+
+  if [[ $mode == share ]]; then
+    exec "$home/lib/ui-sandbox/watch-share" "$desktop" "$network"
+  fi
+
+  case "$mode" in
+    control)
+      said="$(docker exec "$desktop" x11vnc -sync -R noviewonly 2>&1)" \
+        || die "could not turn VNC input on: ${said##*$'\n'}"
+      note "VNC input is on: run 'tools/ui watch --view' to lock it again"
+      view_only=0
+      ;;
+    view)
+      said="$(docker exec "$desktop" x11vnc -sync -R viewonly 2>&1)" \
+        || die "could not turn VNC input off: ${said##*$'\n'}"
+      view_only=1
+      ;;
+    current)
+      if [[ $(docker exec "$desktop" x11vnc -Q viewonly 2> /dev/null || true) == *viewonly:0* ]]; then
+        view_only=0
+      else
+        view_only=1
+      fi
+      ;;
+  esac
+
+  address="$(docker port "$desktop" 6080/tcp | head -n 1)"
+  password="$(docker exec "$desktop" printenv VNC_PASSWORD)"
+
+  if ((view_only == 1)); then
+    echo "http://$address/vnc.html?autoconnect=1&view_only=1&resize=scale#password=$password"
+  else
+    echo "http://$address/vnc.html?autoconnect=1&resize=scale#password=$password"
+  fi
+}
+
+# Prints the port on the host's loopback that Docker published for the relay of `mcp`, or
+# nothing for a sandbox that a tools/ui without `mcp` started.
+mcp_port() {
+  local address
+
+  address="$(docker port "$desktop" "$mcp_relay_port/tcp" 2> /dev/null | head -n 1)" || true
+
+  echo "${address##*:}"
+}
+
+# Starts the container's MCP relay once (if not already running) and prints the published
+# host loopback port on stdout.
+ensure_mcp_relay() {
+  local port address attempt
+
+  require_up
+
+  port="$(mcp_port)"
+
+  [[ -n $port ]] || die "the sandbox was started without a port for MCP: 'tools/ui down', then 'tools/ui up'"
+
+  if ! docker exec "$desktop" pgrep -f -- "/usr/local/lib/desktop/mcp-relay" > /dev/null; then
+    address="$(docker inspect --format "{{(index .NetworkSettings.Networks \"$network\").IPAddress}}" "$desktop")"
+
+    [[ -n $address ]] || die "Docker did not say the desktop's address on $network"
+
+    docker exec --detach "$desktop" bash -c 'exec python3 /usr/local/lib/desktop/mcp-relay "$1" "$2" "$3" >> "$4" 2>&1' \
+      bash "$address" "$mcp_relay_port" "$port" "$out/logs/mcp-relay.log"
+
+    for attempt in $(seq 1 20); do
+      if inside timeout 1 bash -c 'exec 3<>"/dev/tcp/$1/$2"' bash "$address" "$mcp_relay_port" 2> /dev/null; then
+        break
+      fi
+
+      ((attempt < 20)) || die "the relay did not listen within 5 s: see 'tools/ui logs mcp-relay'"
+
+      sleep 0.25
+    done
+  fi
+
+  printf '%s\n' "$port"
+}
+
+# Renders a recipe's mcp.settings template into build/ui/.host/<sandbox>/mcp/<app>/<file>
+# (outside every container's writable mount, visible read-only inside the desktop container)
+# and prints the rendered path.
+render_app_mcp_settings() {
+  local app="$1" port="$2" template fname dest
+
+  prepare_host_state_dir
+  template="$(conf_get "apps.$app.mcp.settings.template")"
+  fname="$(conf_get "apps.$app.mcp.settings.file")"
+  dest="$host_state/mcp/$app/$fname"
+
+  python3 -I "$home/lib/ui-sandbox/config.py" render-mcp "$root" "$template" "$port" "$dest" || exit 1
+  printf '%s\n' "$dest"
+}
+
+# Prints the URL at which a client on this machine reaches an application's MCP server in the
+# sandbox, starts the relay that leads there (once), and renders any configured recipe MCP
+# settings templates. With --json, prints {"url", "port", "settings"}.
+mcp() {
+  local json_mode=false port url app rendered pairs=()
+
+  case "${1:-}" in
+    "") (($# == 0)) || die "usage: tools/ui mcp [--json]" ;;
+    --json)
+      (($# == 1)) || die "usage: tools/ui mcp [--json]"
+      json_mode=true
+      ;;
+    *) die "usage: tools/ui mcp [--json]" ;;
+  esac
+
+  conf_load
+  port="$(ensure_mcp_relay)"
+  url="http://127.0.0.1:$port/mcp"
+
+  if conf_has apps; then
+    while IFS= read -r app; do
+      if conf_has "apps.$app.mcp.settings.template"; then
+        rendered="$(render_app_mcp_settings "$app" "$port")"
+        pairs+=("$app" "$rendered")
+      fi
+    done < <(conf_list apps)
+  fi
+
+  if [[ $json_mode == false ]]; then
+    echo "$url"
+    return 0
+  fi
+
+  python3 -I - "$url" "$port" ${pairs[@]+"${pairs[@]}"} <<'PY'
+import json, sys
+
+url = sys.argv[1]
+port = int(sys.argv[2])
+rest = sys.argv[3:]
+settings = {}
+for idx in range(0, len(rest), 2):
+    settings[rest[idx]] = rest[idx + 1]
+print(json.dumps({"url": url, "port": port, "settings": settings}, ensure_ascii=False, separators=(",", ":")))
+PY
+}
+
+# Prints the image the desktop's container was started from.
+running_image() {
+  docker container inspect --format '{{.Config.Image}}' "$desktop"
+}
+
+# Prints an image, and the image it was built on, where it says.
+image_and_base() {
+  local base
+
+  base="$(docker image inspect --format '{{index .Config.Labels "ui-sandbox.base"}}' "$1" 2> /dev/null)" || base=""
+
+  echo "$1${base:+ on $base}"
+}
+
+# Walks ui-sandbox.base labels from a running image until hitting its underlying base image
+# (desktop or java), so `status` checks freshness without hashing large project build contexts.
+running_base_image() {
+  local cur="$1" kind base hops=0
+
+  while [[ -n $cur && $hops -lt 16 ]]; do
+    ((hops += 1))
+    kind="$(docker image inspect --format '{{index .Config.Labels "ui-sandbox.image"}}' "$cur" 2> /dev/null || true)"
+    if [[ $kind != project ]]; then
+      printf '%s\n' "$cur"
+      return 0
+    fi
+    base="$(docker image inspect --format '{{index .Config.Labels "ui-sandbox.base"}}' "$cur" 2> /dev/null || true)"
+    [[ -n $base ]] || break
+    cur="$base"
+  done
+
+  printf '%s\n' "$cur"
+}
+
+status() {
+  # Pictures need only the host identity. A stalled agent must not block display capture.
+  if [[ ${1:-} == --sandbox-only ]]; then
+    echo "sandbox:   $sandbox"
+    return
+  fi
+
+  conf_load
+
+  local line image running_name running_version base_name running_base_ref
+
+  echo "sandbox:   $sandbox"
+  echo "root:      $root"
+  echo "project:   $project_name"
+
+  if ! is_running "$desktop"; then
+    echo "state:     down"
+
+    if is_base_image "$default_image"; then
+      resolve_image "$default_image"
+
+      if has_image "$target_image"; then
+        echo "images:    $(image_and_base "$target_image")"
+      elif [[ $target_image == "$desktop_image" ]]; then
+        echo "images:    $desktop_image, which 'up' builds"
+      else
+        echo "images:    $target_image on $desktop_image, which 'up' builds"
+      fi
+    else
+      base_name="$(base_image_of_name "$default_image")"
+      resolve_image "$base_name"
+      echo "images:    $default_image on $target_image, which 'up' builds"
+    fi
+
+    return 1
+  fi
+
+  image="$(running_image)"
+  running_name="$(running_image_name)"
+  running_version="$(docker container inspect --format '{{index .Config.Labels "ui-sandbox.version"}}' "$desktop" 2> /dev/null || true)"
+
+  base_name="$(base_image_of_name "${running_name:-$default_image}")"
+  running_base_ref="$(running_base_image "$image")"
+  resolve_image "$base_name"
+
+  echo "state:     up"
+  echo "images:    $(image_and_base "$image")"
+  echo "version:   ${running_version:-unknown}"
+
+  if [[ $running_base_ref != "$target_image" ]]; then
+    echo "sources:   describe $target_image now: 'down' and 'up' start that one"
+  fi
+
+  if [[ -n $running_version && $running_version != "$ui_version" ]]; then
+    echo "driver:    started by ui-sandbox $running_version, and this is $ui_version: 'down' and 'up' switch to it"
+  fi
+
+  echo "desktop:   $(docker exec "$desktop" desktop-ready 2>&1 || true)"
+  echo "published: $(docker port "$desktop" | tr '\n' ' ')"
+  echo "watch:     $(watch)"
+
+  local share_url=""
+  if [[ -x $home/lib/ui-sandbox/watch-share ]]; then
+    share_url="$("$home/lib/ui-sandbox/watch-share" --status "$desktop" 2> /dev/null || true)"
+  fi
+  if [[ -n $share_url ]]; then
+    echo "share:     $share_url"
+  fi
+
+  echo "output:    $out"
+
+  while read -r line; do
+    echo "app:       $line"
+  done < <(docker exec "$desktop" "$swing_driver_bin/sandbox-app" status)
+
+  local svc_name svc_state svc_addr svc_json
+  while IFS=$'\t' read -r svc_name svc_state; do
+    [[ -n $svc_name ]] || continue
+    svc_addr="$(conf_get "services.$svc_name.address")"
+    svc_json="$(
+      python3 -I -c '
+import json, sys
+obj = {"name": sys.argv[1], "state": sys.argv[2]}
+if sys.argv[3]:
+    obj["address"] = sys.argv[3]
+print(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+' "$svc_name" "$svc_state" "$svc_addr"
+    )"
+    echo "service:   $svc_json"
+  done < <(
+    docker ps --all --filter "label=$label=$sandbox" --filter "label=ui-sandbox.role=service" \
+      --format '{{.Label "ui-sandbox.service"}}{{"\t"}}{{.State}}' 2> /dev/null | LC_ALL=C sort
+  )
+
+  echo "agents:    $(docker exec "$desktop" "$swing_driver_bin/agent-find" 2>&1 || true)"
+}
+
+# Resolves a --java CLI value (version, relative project path, or absolute image path)
+# to a container directory for sandbox-app --java-home.
+resolve_cli_java() {
+  local spec="$1" base_dir="$2" resolved
+
+  if [[ $spec =~ ^[1-9][0-9]*$ ]]; then
+    printf '/opt/java/%s\n' "$spec"
+    return 0
+  fi
+
+  if [[ $spec == "~/"* || $spec == "~" ]]; then
+    die "--java cannot mount a host JDK ($spec): name it under java.host in ui-sandbox.json before 'tools/ui up'"
+  fi
+
+  if [[ $spec == /* ]]; then
+    printf '%s\n' "$spec"
+    return 0
+  fi
+
+  resolved="$(resolve_physical_path "$base_dir/$spec")"
+  if [[ $resolved != "$root" && $resolved != "$root"/* ]]; then
+    die "--java: '$spec' resolves to $resolved, outside project root $root"
+  fi
+
+  printf '%s\n' "$resolved"
+}
+
+# Starts an application inside the container — either a recipe from ui-sandbox.json (without
+# `--`) or an ad hoc command (with `--`) — while keeping --env values off every docker exec
+# and sandbox-app command line. Values travel via UI_SANDBOX_APP_ENV_<NAME> in docker exec's
+# environment (passed with `-e UI_SANDBOX_APP_ENV_<NAME>`), so host or container variables
+# such as DOCKER_HOST or BASH_ENV cannot be overwritten in transit.
+sandbox_app_start() {
+  local name="" ad_hoc=false caller_mcp=false
+  local caller_java="" caller_agent="" caller_no_agent=false caller_plugins="" caller_wait=""
+  local caller_env_names=() caller_env_values=() ad_hoc_cmd=()
+  local forwarded=() docker_env=() transit_names=() transit_values=()
+  local var_pattern='^[A-Za-z_][A-Za-z0-9_]*$'
+  local spec var val transit i j overridden
+  local run_workdir="$workdir" java_home="" fresh_dir="" idle_tool="" build_cmd=""
+  local req_image="" chain="" running_name="" recipes="" jhome="" jhost="" real_jdk="" mounted=""
+  local rplugins="" wait_s="" raw_out="" status_code=0
+  local mcp_port_num="" mcp_url_val="" mcp_port_var="" rendered_mcp=""
+
+  (($# >= 1)) || die "usage: tools/ui app start <name> [<option>...] [-- <command...>]"
+  name="$1"
+  shift
+
+  [[ $name =~ $name_pattern ]] \
+    || die "'$name' is not an application's name: letters, digits, '.', '_' and '-', from a letter or a digit"
+
+  while (($# > 0)); do
+    case "$1" in
+      --)
+        shift
+        ad_hoc=true
+        ad_hoc_cmd=("$@")
+        break
+        ;;
+      --mcp)
+        caller_mcp=true
+        shift
+        ;;
+      --java)
+        (($# >= 2)) || die "--java takes a version or path"
+        caller_java="$2"
+        shift 2
+        ;;
+      --agent)
+        (($# >= 2)) || die "--agent takes a directory"
+        caller_agent="$2"
+        shift 2
+        ;;
+      --no-agent)
+        caller_no_agent=true
+        shift
+        ;;
+      --plugins)
+        (($# >= 2)) || die "--plugins takes a directory"
+        caller_plugins="$2"
+        shift 2
+        ;;
+      --wait)
+        (($# >= 2)) || die "--wait takes a number of seconds"
+        caller_wait="$2"
+        shift 2
+        ;;
+      --env)
+        (($# >= 2)) || die "--env takes <NAME> or <NAME>=<value>"
+        spec="$2"
+        shift 2
+
+        if [[ $spec == *=* ]]; then
+          var="${spec%%=*}"
+          val="${spec#*=}"
+          [[ $var =~ $var_pattern ]] || die "--env takes <NAME> or <NAME>=<value>, not '$spec'"
+        else
+          var="$spec"
+          [[ $var =~ $var_pattern ]] || die "--env takes <NAME> or <NAME>=<value>, not '$spec'"
+          transit="UI_SANDBOX_APP_ENV_${var}"
+          if [[ -n ${!transit+set} ]]; then
+            val="${!transit}"
+          elif [[ -n ${!var+set} ]]; then
+            val="${!var}"
+          else
+            die "--env $var: environment variable $var is not set"
+          fi
+        fi
+
+        caller_env_names+=("$var")
+        caller_env_values+=("$val")
+        ;;
+      *)
+        die "unknown option '$1' for app start: see 'tools/ui help'"
+        ;;
+    esac
+  done
+
+  if [[ -n $caller_agent && $caller_no_agent == true ]]; then
+    die "--agent and --no-agent say different things: give one of them"
+  fi
+
+  forwarded=("$name")
+
+  if [[ $ad_hoc == true ]]; then
+    [[ $caller_mcp == false ]] || die "--mcp uses a recipe's mcp section in ui-sandbox.json, not an ad hoc command after --"
+    ((${#ad_hoc_cmd[@]} > 0)) || die "app start $name -- needs a command after --"
+
+    conf_load
+    if conf_has "apps.$name.command"; then
+      note "starting $name with the command given, not the recipe in ui-sandbox.json"
+    fi
+
+    if [[ -n $caller_java ]]; then
+      java_home="$(resolve_cli_java "$caller_java" "$workdir")"
+      forwarded+=(--java-home "$java_home")
+    fi
+
+    if [[ -n $caller_agent ]]; then
+      forwarded+=(--agent "$caller_agent")
+    elif [[ $caller_no_agent == true ]]; then
+      forwarded+=(--no-agent)
+    fi
+
+    [[ -z $caller_plugins ]] || forwarded+=(--plugins "$caller_plugins")
+    [[ -z $caller_wait ]] || forwarded+=(--wait "$caller_wait")
+
+    if ((${#caller_env_names[@]} > 0)); then
+      for i in "${!caller_env_names[@]}"; do
+        var="${caller_env_names[$i]}"
+        val="${caller_env_values[$i]}"
+        transit="UI_SANDBOX_APP_ENV_${var}"
+        transit_names+=("$transit")
+        transit_values+=("$val")
+        docker_env+=(-e "$transit")
+        forwarded+=(--env "$var")
+      done
+    fi
+
+    forwarded+=(-- "${ad_hoc_cmd[@]}")
+
+    (
+      if ((${#transit_names[@]} > 0)); then
+        for i in "${!transit_names[@]}"; do
+          printf -v "${transit_names[$i]}" '%s' "${transit_values[$i]}"
+          export "${transit_names[$i]}"
+        done
+      fi
+
+      exec docker exec ${docker_env[@]+"${docker_env[@]}"} --workdir "$run_workdir" "$desktop" \
+        "$swing_driver_bin/sandbox-app" start "${forwarded[@]}"
+    )
+    return
+  fi
+
+  # Recipe start: look up apps.<name> in ui-sandbox.json.
+  conf_load
+
+  if ! conf_has "apps.$name.command"; then
+    if conf_has apps; then
+      recipes="$(conf_list apps | paste -sd ',' - | sed 's/,/, /g')"
+    fi
+    die "no recipe named $name in ui-sandbox.json: give the command after --, or add one.${recipes:+ The recipes: $recipes}"
+  fi
+
+  req_image="$(conf_get "apps.$name.image")"
+  if [[ -n $req_image ]]; then
+    chain="$(docker container inspect --format '{{index .Config.Labels "ui-sandbox.images"}}' "$desktop" 2> /dev/null || true)"
+    running_name="${chain##*,}"
+    if [[ ",$chain," != *",$req_image,"* ]]; then
+      die "$name needs the image $req_image, and the sandbox runs ${running_name:-unknown}: 'tools/ui down', then 'tools/ui up --image $req_image'"
+    fi
+  fi
+
+  if [[ -n $caller_java ]]; then
+    java_home="$(resolve_cli_java "$caller_java" "$root")"
+  elif conf_has "apps.$name.java.version"; then
+    java_home="/opt/java/$(conf_get "apps.$name.java.version")"
+  elif conf_has "apps.$name.java.home"; then
+    jhome="$(conf_get "apps.$name.java.home")"
+    if [[ $jhome == /* ]]; then
+      java_home="$jhome"
+    else
+      java_home="$(resolve_physical_path "$root/$jhome")"
+      [[ $java_home == "$root" || $java_home == "$root"/* ]] \
+        || die "apps.$name.java.home: '$jhome' leaves the project"
+    fi
+  elif conf_has "apps.$name.java.host"; then
+    jhost="$(conf_get "apps.$name.java.host")"
+    real_jdk="$(resolve_physical_path "$jhost")"
+    mounted="$(docker container inspect --format '{{range .Mounts}}{{.Destination}}{{"\n"}}{{end}}' "$desktop" 2> /dev/null || true)"
+    if ! grep -Fxq -- "$real_jdk" <<< "$mounted"; then
+      die "the sandbox started before ui-sandbox.json named $real_jdk: 'tools/ui down', then 'tools/ui up'"
+    fi
+    java_home="$real_jdk"
+  elif conf_has "apps.$name.java.host.fromEnv"; then
+    die "apps.$name.java.host: environment variable $(conf_get "apps.$name.java.host.fromEnv") is not set"
+  fi
+
+  [[ -z $java_home ]] || forwarded+=(--java-home "$java_home")
+
+  if [[ -n $caller_agent ]]; then
+    forwarded+=(--agent "$caller_agent")
+  elif [[ $caller_no_agent == true ]]; then
+    forwarded+=(--no-agent)
+  elif [[ $(conf_get "apps.$name.agent") == false ]]; then
+    forwarded+=(--no-agent)
+  fi
+
+  if [[ -n $caller_plugins ]]; then
+    forwarded+=(--plugins "$caller_plugins")
+  elif conf_has "apps.$name.plugins"; then
+    rplugins="$(resolve_physical_path "$root/$(conf_get "apps.$name.plugins")")"
+    [[ $rplugins == "$root" || $rplugins == "$root"/* ]] \
+      || die "apps.$name.plugins leaves the project"
+    forwarded+=(--plugins "$rplugins")
+  fi
+
+  fresh_dir="$(conf_get "apps.$name.freshDir")"
+  [[ -z $fresh_dir ]] || forwarded+=(--fresh-dir "$fresh_dir")
+
+  if [[ $caller_mcp == true ]]; then
+    conf_has "apps.$name.mcp" || die "recipe $name has no mcp section in ui-sandbox.json"
+    mcp_port_num="$(ensure_mcp_relay)"
+    mcp_url_val="http://127.0.0.1:$mcp_port_num/mcp"
+    note "MCP relay: $mcp_url_val"
+
+    if conf_has "apps.$name.mcp.portVariable"; then
+      mcp_port_var="$(conf_get "apps.$name.mcp.portVariable")"
+    fi
+
+    if conf_has "apps.$name.mcp.settings.template"; then
+      rendered_mcp="$(render_app_mcp_settings "$name" "$mcp_port_num")"
+      forwarded+=(--fresh-file "$rendered_mcp")
+    fi
+  fi
+
+  wait_s="${caller_wait:-$(conf_get "apps.$name.waitSeconds")}"
+  [[ -z $wait_s ]] || forwarded+=(--wait "$wait_s")
+
+  # Recipe env first, skipping any variable overridden by --mcp portVariable or caller --env.
+  if ((${#conf_keys[@]} > 0)); then
+    for i in "${!conf_keys[@]}"; do
+      if [[ ${conf_keys[$i]} == "apps.$name.env" ]]; then
+        spec="${conf_vals[$i]}"
+        var="${spec%%=*}"
+        val="${spec#*=}"
+        overridden=false
+        if [[ -n $mcp_port_var && $var == "$mcp_port_var" ]]; then
+          overridden=true
+        fi
+        if [[ $overridden == false ]] && ((${#caller_env_names[@]} > 0)); then
+          for j in "${!caller_env_names[@]}"; do
+            if [[ ${caller_env_names[$j]} == "$var" ]]; then
+              overridden=true
+              break
+            fi
+          done
+        fi
+        if [[ $overridden == false ]]; then
+          transit="UI_SANDBOX_APP_ENV_${var}"
+          transit_names+=("$transit")
+          transit_values+=("$val")
+          docker_env+=(-e "$transit")
+          forwarded+=(--env "$var")
+        fi
+      fi
+    done
+  fi
+
+  if [[ -n $mcp_port_var ]]; then
+    overridden=false
+    if ((${#caller_env_names[@]} > 0)); then
+      for j in "${!caller_env_names[@]}"; do
+        if [[ ${caller_env_names[$j]} == "$mcp_port_var" ]]; then
+          overridden=true
+          break
+        fi
+      done
+    fi
+    if [[ $overridden == false ]]; then
+      transit="UI_SANDBOX_APP_ENV_${mcp_port_var}"
+      transit_names+=("$transit")
+      transit_values+=("$mcp_port_num")
+      docker_env+=(-e "$transit")
+      forwarded+=(--env "$mcp_port_var")
+    fi
+  fi
+
+  if ((${#caller_env_names[@]} > 0)); then
+    for i in "${!caller_env_names[@]}"; do
+      var="${caller_env_names[$i]}"
+      val="${caller_env_values[$i]}"
+      transit="UI_SANDBOX_APP_ENV_${var}"
+      transit_names+=("$transit")
+      transit_values+=("$val")
+      docker_env+=(-e "$transit")
+      forwarded+=(--env "$var")
+    done
+  fi
+
+  forwarded+=(--)
+  if ((${#conf_keys[@]} > 0)); then
+    for i in "${!conf_keys[@]}"; do
+      if [[ ${conf_keys[$i]} == "apps.$name.command" ]]; then
+        forwarded+=("${conf_vals[$i]}")
+      fi
+    done
+  fi
+
+  # Recipes always start in the project root, whatever directory ui runs from.
+  run_workdir="$root"
+  build_cmd="$(conf_get "apps.$name.build")"
+  idle_tool="$(conf_get "apps.$name.idleTool")"
+
+  raw_out="$(
+    if ((${#transit_names[@]} > 0)); then
+      for i in "${!transit_names[@]}"; do
+        printf -v "${transit_names[$i]}" '%s' "${transit_values[$i]}"
+        export "${transit_names[$i]}"
+      done
+    fi
+
+    exec docker exec ${docker_env[@]+"${docker_env[@]}"} --workdir "$run_workdir" "$desktop" \
+      "$swing_driver_bin/sandbox-app" start "${forwarded[@]}"
+  )" || status_code=$?
+
+  if ((status_code != 0)); then
+    [[ -z $raw_out ]] || printf '%s\n' "$raw_out"
+    if [[ -n $build_cmd ]]; then
+      note "build $name with: $build_cmd"
+    fi
+    return "$status_code"
+  fi
+
+  python3 -I -c '
+import json, sys
+
+recipe, idle_tool, mcp_url, mcp_port = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+raw = sys.stdin.read().strip()
+try:
+    data = json.loads(raw)
+except ValueError:
+    print(raw)
+    sys.exit(0)
+
+if isinstance(data, dict):
+    data["recipe"] = recipe
+    if idle_tool:
+        data["idleTool"] = idle_tool
+    if mcp_url and mcp_port:
+        data["mcp"] = {"url": mcp_url, "port": int(mcp_port)}
+print(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+' "$name" "$idle_tool" "$mcp_url_val" "$mcp_port_num" <<< "$raw_out"
+}
+
+# Calls a recipe's configured idleTool with wait:=true.
+idle() {
+  local target_app="" idle_tool="" app candidates=() running_candidates=()
+  local app_json port_args=() port="" list=""
+
+  conf_load
+  require_up
+
+  if (($# > 0)) && [[ $1 != *=* && $1 != \{* && $1 != -* ]]; then
+    target_app="$1"
+    shift
+    conf_has "apps.$target_app.command" || die "no recipe named $target_app in ui-sandbox.json"
+    idle_tool="$(conf_get "apps.$target_app.idleTool")"
+    [[ -n $idle_tool ]] || die "recipe $target_app has no idleTool in ui-sandbox.json"
+  else
+    if conf_has apps; then
+      while IFS= read -r app; do
+        if conf_has "apps.$app.idleTool"; then
+          candidates+=("$app")
+        fi
+      done < <(conf_list apps)
+    fi
+
+    if ((${#candidates[@]} == 0)); then
+      die "no recipe in ui-sandbox.json defines idleTool"
+    elif ((${#candidates[@]} == 1)); then
+      target_app="${candidates[0]}"
+    else
+      for app in "${candidates[@]}"; do
+        app_json="$(docker exec "$desktop" "$swing_driver_bin/sandbox-app" status "$app" 2> /dev/null || true)"
+        if [[ $app_json == *'"running":true'* ]]; then
+          running_candidates+=("$app")
+        fi
+      done
+
+      if ((${#running_candidates[@]} == 1)); then
+        target_app="${running_candidates[0]}"
+      else
+        list="$(printf '%s\n' "${candidates[@]}" | paste -sd ',' - | sed 's/,/, /g')"
+        die "more than one recipe defines idleTool ($list): run 'tools/ui idle <app>'"
+      fi
+    fi
+
+    idle_tool="$(conf_get "apps.$target_app.idleTool")"
+  fi
+
+  # Require target_app to be running and to own a matching Swing agent by PID/PGID; never fall
+  # back to another application's agent when target_app is stopped or has no agent.
+  app_json="$(docker exec "$desktop" "$swing_driver_bin/sandbox-app" status "$target_app" 2> /dev/null || true)"
+  [[ -n $app_json ]] || die "could not query status of application $target_app"
+
+  local agents_json ps_out=""
+  agents_json="$(docker exec "$desktop" "$swing_driver_bin/agent-find" 2> /dev/null || echo '[]')"
+  ps_out="$(docker exec "$desktop" ps -eo pid=,pgid= 2> /dev/null || true)"
+  port="$(
+    python3 -I - "$target_app" "$app_json" "$agents_json" "$ps_out" <<'PY'
+import json, sys
+
+app_name = sys.argv[1]
+try:
+    app = json.loads(sys.argv[2])
+    agents = json.loads(sys.argv[3])
+except ValueError as exc:
+    print(f"ui: could not read status or agents for {app_name}: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(app, dict) or app.get("pid") is None:
+    print(f"ui: application {app_name} has not been started: run 'tools/ui app start {app_name}' first", file=sys.stderr)
+    sys.exit(1)
+
+if not app.get("running"):
+    print(f"ui: application {app_name} is not running", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(agents, list):
+    agents = []
+
+pid = app.get("pid")
+pgids = {}
+for line in sys.argv[4].splitlines():
+    parts = line.split()
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        pgids[int(parts[0])] = int(parts[1])
+
+matching = []
+for agent in agents:
+    if not isinstance(agent, dict) or not isinstance(agent.get("port"), int):
+        continue
+    apid = agent.get("pid")
+    if apid == pid or pgids.get(apid) == pid:
+        matching.append(agent["port"])
+
+if not matching:
+    print(f"ui: application {app_name} is running, but no Swing agent answers in it", file=sys.stderr)
+    sys.exit(1)
+
+if len(matching) > 1:
+    print(f"ui: more than one Swing agent answers in {app_name}", file=sys.stderr)
+    sys.exit(1)
+
+print(matching[0])
+PY
+  )" || exit 1
+
+  [[ -n $port ]] || die "no Swing agent port found for $target_app"
+  inside "$swing_driver_bin/agent-call" --port "$port" "$idle_tool" wait:=true "$@"
+}
+
+app() {
+  case "${1:-}" in
+    start)
+      require_up
+      shift
+      sandbox_app_start "$@"
+      ;;
+    stop | status | restart)
+      require_up
+      inside "$swing_driver_bin/sandbox-app" "$@"
+      ;;
+    *) die "usage: tools/ui app start <name> [<option>...] [-- <command...>] | app stop <name> | app status [<name>] | app restart <name>" ;;
+  esac
+}
+
+logs() {
+  local name="" lines="" follow=()
+
+  while (($# > 0)); do
+    case "$1" in
+      --tail)
+        lines="${2:?--tail takes a number of lines}"
+        shift 2
+        ;;
+      --follow | -f)
+        follow=(-f)
+        shift
+        ;;
+      -*) die "usage: tools/ui logs [<name>] [--tail <lines>] [--follow]" ;;
+      *)
+        name="$1"
+        shift
+        ;;
+    esac
+  done
+
+  if [[ -z $name ]]; then
+    docker logs --tail "${lines:-all}" ${follow[@]+"${follow[@]}"} "$desktop"
+    return
+  fi
+
+  # The name makes a path, which must stay in the log directory.
+  [[ $name =~ $name_pattern ]] \
+    || die "'$name' is not an application's name: letters, digits, '.', '_' and '-', from a letter or a digit"
+
+  # The log is a file on this side too, and is still there when the sandbox is down. The
+  # container can write its directory, and a link there would be read on this side.
+  [[ -f $out/logs/$name.log ]] || die "no application named $name has written a log in $out/logs"
+  [[ ! -L $out/logs/$name.log ]] || die "$out/logs/$name.log is a link, and is not read"
+
+  tail -n "${lines:-+1}" ${follow[@]+"${follow[@]}"} "$out/logs/$name.log"
+}
+
+# Takes a picture in the container, into the output directory, and copies it to where it
+# was asked for: the copy is this user's own file, wherever it is.
+shot() {
+  local file="" component="" region=""
+  local options=() which=() fields=()
+
+  while (($# > 0)); do
+    case "$1" in
+      --out)
+        file="${2:?--out takes a file}"
+        shift 2
+        ;;
+      --component)
+        component="${2:?--component takes a query, as JSON}"
+        shift 2
+        ;;
+      --region)
+        region="${2:?--region takes <x>,<y>,<width>,<height>}"
+        shift 2
+        ;;
+      --pointer)
+        options+=(--pointer)
+        shift
+        ;;
+      --to)
+        options+=(--to "${2:?--to takes <width>x<height>}")
+        shift 2
+        ;;
+      --main | --pid | --window | --port)
+        which+=("$1" "${2:?$1 takes a value}")
+        shift 2
+        ;;
+      *) die "usage: tools/ui shot --out <file.png> [--region <x>,<y>,<width>,<height>] [--pointer] [--component <query, as JSON>]" ;;
+    esac
+  done
+
+  [[ -n $file ]] || die "shot needs --out <file.png>"
+  [[ -z $region || $region =~ ^[0-9]+,[0-9]+,[0-9]+,[0-9]+$ ]] || die "--region takes <x>,<y>,<width>,<height>, not '$region'"
+
+  [[ -z $component || ${#options[@]} -eq 0 ]] || die "--pointer and --to are for a picture of the display, not of a component"
+
+  require_up
+
+  # Keep the path in scope for EXIT if the guest leaves a partial picture.
+  taken="$out/shots/.taking-$(token).png"
+  trap 'python3 -I "$home/lib/ui-sandbox/capture.py" "$taken"' EXIT
+
+  if [[ -z $component ]]; then
+    [[ -z $region ]] || options+=(--region "$region")
+
+    inside desktop-control screenshot --out "$taken" ${options[@]+"${options[@]}"}
+  else
+    # A query is an object. Anything else names one component by its ref.
+    case "$component" in
+      \{*) fields=("query:=$component") ;;
+      *) fields=("ref=$component") ;;
+    esac
+
+    [[ -z $region ]] || fields+=("region:=[$region]")
+
+    inside "$swing_driver_bin/agent-call" ${which[@]+"${which[@]}"} --png "$taken" screenshot "${fields[@]}"
+  fi
+
+  python3 -I "$home/lib/ui-sandbox/capture.py" "$taken" "$file"
+  trap - EXIT
+}
+
+record() {
+  require_up
+
+  case "${1:-}" in
+    start) inside video-start "${2:-ui-$(date -u +%Y%m%dT%H%M%SZ)}" ;;
+    stop) inside video-stop ;;
+    *) die "usage: tools/ui record start [<name>] | record stop" ;;
+  esac
+}
+
+# Runs the Swing agent's windowed tests in a sandbox of their own, which is there only while
+# they run. They send real input, and nothing else may use their display: this worktree's
+# own sandbox, and whatever runs in it, is left as it is.
+agent_tests() {
+  local java_version=25
+
+  if [[ -f $home/lib/ui-sandbox/VERSION || $root != "$home" || ! -x $home/sandbox/agent-tests/run ]]; then
+    die "agent-tests runs only in a checkout of ui-sandbox itself"
+  fi
+
+  if [[ ${1:-} == --java ]]; then
+    java_version="${2:?--java takes a Java version, such as 17 or 25}"
+    shift 2
+  fi
+
+  java_jdk_ref "$java_version" > /dev/null
+
+  use "$sandbox-tests"
+
+  ensure_image "java-$java_version"
+
+  # However this ends, the sandbox goes. A run that was killed could not see to that, and
+  # start_desktop removes what it left.
+  trap 'down > /dev/null' EXIT
+
+  start_desktop "" "$target_image" "$target_chain"
+
+  if [[ -z ${CI:-} ]]; then
+    note "the tests' display can be watched at $(watch)"
+  fi
+
+  # Docker's client exits with 0 when it is interrupted, and a run that was cut short must
+  # not pass for one whose tests passed. The summary is the last thing a run writes, so
+  # only this run's may be there at the end.
+  rm -f "$out/summary.txt"
+
+  inside "$home/sandbox/agent-tests/run" "$out" "$@"
+
+  [[ -f $out/summary.txt ]] || die "the tests did not run to their end: they left no summary"
+}
+
+(($# > 0)) || {
+  help
+  exit 64
+}
+
+command="$1"
+shift
+
+case "$command" in
+  help | --help | -h)
+    help
+    exit 0
+    ;;
+  version)
+    (($# == 0)) || die "usage: tools/ui version"
+    echo "$ui_version"
+    exit 0
+    ;;
+  init)
+    require_python
+    _init_logical="$(pwd -L)"
+    _init_cwd="$(pwd -P)"
+    if is_under_build_ui "$_init_logical" || is_under_build_ui "$_init_cwd"; then
+      die "$_init_cwd is inside build/ui/, which is sandbox output; run 'ui init' from your project directory"
+    fi
+    if [[ -n ${UI_SANDBOX_CALLER_DIR:-} ]]; then
+      if is_under_build_ui "$UI_SANDBOX_CALLER_DIR"; then
+        die "$UI_SANDBOX_CALLER_DIR is inside build/ui/, which is sandbox output; run 'ui init' from your project directory"
+      fi
+      if [[ -d $UI_SANDBOX_CALLER_DIR ]]; then
+        _init_caller="$(cd -P "$UI_SANDBOX_CALLER_DIR" && pwd -P)"
+        if is_under_build_ui "$_init_caller"; then
+          die "$_init_caller is inside build/ui/, which is sandbox output; run 'ui init' from your project directory"
+        fi
+        case "$_init_caller/" in
+          "${_init_cwd%/}"/*) cd "$_init_caller" ;;
+        esac
+      fi
+    fi
+    unset UI_SANDBOX_CALLER_DIR
+    exec python3 -I "$home/lib/ui-sandbox/init.py" "$@"
+    ;;
+esac
+
+resolve_project
+
+if ! is_builtin_command "$command"; then
+  run_project_command "$command" "$@"
+fi
+
+case "$command" in
+  config)
+    config_cmd "$@"
+    exit 0
+    ;;
+  build)
+    # `build --names` resolves image tags without calling Docker.
+    for _arg in "$@"; do
+      if [[ $_arg == --names ]]; then
+        build "$@"
+        exit 0
+      fi
+    done
+    ;;
+esac
+
+case "${UI_SANDBOX_BACKEND:-linux}" in
+  linux) ;;
+  macos | windows)
+    backend_cli="$home/lib/backends/${UI_SANDBOX_BACKEND}/ui.py"
+    [[ -f $backend_cli ]] \
+      || die "the ${UI_SANDBOX_BACKEND} backend is not installed ($backend_cli is missing)"
+    exec python3 -I "$backend_cli" "$root" "$sandbox" "$workdir" "$command" "$@"
+    ;;
+  *) die "UI_SANDBOX_BACKEND must be linux, macos or windows" ;;
+esac
+
+require_docker
+
+case "$command" in
+  up | down | status | watch | mcp | sweep | build | images | app | idle | logs | shot | record)
+    "$command" "$@"
+    ;;
+  service)
+    service_cmd "$@"
+    ;;
+  agent-tests)
+    agent_tests "$@"
+    ;;
+  windows | pointer | click | move | drag | scroll | key)
+    require_up
+    inside desktop-control "$command" "$@"
+    ;;
+  type)
+    require_up
+    inside_reading desktop-control type "$@"
+    ;;
+  desktop)
+    require_up
+    inside desktop-control "$@"
+    ;;
+  observe | locate | describe | read | settle)
+    require_up
+    inside_reading "$swing_driver_bin/agent-call" "$command" "$@"
+    ;;
+  perform)
+    require_up
+
+    # A first word that is only a word is the action.
+    if [[ ${1:-} =~ ^[a-z_]+$ ]]; then
+      set -- "action=$1" "${@:2}"
+    fi
+
+    inside_reading "$swing_driver_bin/agent-call" perform "$@"
+    ;;
+  call)
+    require_up
+    inside_reading "$swing_driver_bin/agent-call" "$@"
+    ;;
+  tools)
+    require_up
+    inside "$swing_driver_bin/agent-call" --tools "$@"
+    ;;
+  agents)
+    require_up
+    inside "$swing_driver_bin/agent-find" "$@"
+    ;;
+  exec)
+    require_up
+    inside "$@"
+    ;;
+  *)
+    die "there is no command '$command': see 'tools/ui help'"
+    ;;
+esac

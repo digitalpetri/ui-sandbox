@@ -1,0 +1,1419 @@
+#!/usr/bin/env python3
+"""Usage: tools/ui-mcp-test
+
+The test of tools/ui-mcp that needs no sandbox and no Docker. Gradle's check does not run it.
+"""
+
+import json
+import os
+import select
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import types
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+SERVER = os.path.join(ROOT, "bin", "ui-mcp")
+AGENT_SCHEMAS = os.path.join(ROOT, "swing-agent", "docs", "tool-schemas.json")
+AGENT_DESCRIPTIONS = os.path.join(ROOT, "swing-agent", "docs", "tool-descriptions.json")
+
+STATELESS_META = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientInfo": {"name": "ui-mcp-test", "version": "1"},
+    "io.modelcontextprotocol/clientCapabilities": {},
+}
+
+
+class Session:
+    """The server, spoken to over its standard input and output."""
+
+    def __init__(self, env=None, server=SERVER, cwd=None, args=None, capture_stderr=False):
+        self.process = subprocess.Popen(
+            [server, *(args or ())],
+            cwd=cwd or ROOT,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE if capture_stderr else None,
+            text=True,
+            env={**os.environ, **(env or {})},
+        )
+        self.next_id = 0
+
+    def send(self, *messages):
+        self.process.stdin.write("".join(json.dumps(message) + "\n" for message in messages))
+        self.process.stdin.flush()
+
+    def receive(self, seconds=30):
+        """The next message from the server, or None if none comes within the seconds given."""
+        ready, _, _ = select.select([self.process.stdout], [], [], seconds)
+
+        return json.loads(self.process.stdout.readline()) if ready else None
+
+    def request(self, method, params=None):
+        self.next_id += 1
+        message = {"jsonrpc": "2.0", "id": self.next_id, "method": method}
+
+        if params is not None:
+            message["params"] = params
+
+        self.send(message)
+
+        return self.receive()
+
+    def call(self, name, arguments):
+        """A tool's result: whether it is an error, and its text."""
+        result = self.request("tools/call", {"name": name, "arguments": arguments})["result"]
+
+        return result["isError"], " ".join(part["text"] for part in result["content"] if part["type"] == "text")
+
+    def close(self):
+        self.process.stdin.close()
+        self.process.wait(timeout=10)
+        self.process.stdout.close()
+        if self.process.stderr is not None:
+            self.process.stderr.close()
+
+
+def strip_descriptions(schema):
+    """Returns a copy of a JSON Schema with description text removed, keeping every
+    property name, type, pattern, required list, and validation constraint intact."""
+    if isinstance(schema, dict):
+        return {k: strip_descriptions(v) for k, v in schema.items() if k != "description"}
+    if isinstance(schema, list):
+        return [strip_descriptions(item) for item in schema]
+    return schema
+
+
+def server_module():
+    """The server's own code, as a module, for what only its insides can show. It is compiled
+    here, and leaves no bytecode beside the server."""
+    module = types.ModuleType("ui_mcp")
+    module.__file__ = SERVER
+
+    with open(SERVER, encoding="utf-8") as file:
+        exec(compile(file.read(), SERVER, "exec"), module.__dict__)
+
+    return module
+
+
+class CaptureTest(unittest.TestCase):
+    def test_replacing_a_private_picture_keeps_it_private(self):
+        # A refresh under the usual 022 umask must not turn a 0600 capture into a 0644 file.
+        capture = server_module().CAPTURE
+        with tempfile.TemporaryDirectory() as scratch:
+            path = os.path.join(scratch, "private.png")
+            with open(path, "wb"):
+                os.chmod(path, 0o600)
+            capture.write_atomically(path, b"new")
+            self.assertEqual(0o600, os.stat(path).st_mode & 0o777)
+            os.symlink(scratch, os.path.join(scratch, "link"))
+            with self.assertRaises(OSError):
+                capture.write_atomically(os.path.join(scratch, "link", "..", "private.png"), b"")
+
+    def test_capture_never_follows_a_link_in_live_output(self):
+        # The guest can replace shots after desktop startup, including between taking
+        # the picture and keeping it. Recheck all components on each host operation.
+        server = server_module()
+        with tempfile.TemporaryDirectory() as scratch:
+            root = os.path.realpath(scratch)
+            status = server.parse_status("sandbox: test\ndesktop: {}\nsandbox: other")
+            self.assertEqual("test", status["sandbox"])
+            output = server.output_directory(root, "test")
+            shots = os.path.join(output, "shots")
+            os.makedirs(shots)
+            call = types.SimpleNamespace(root=root, status=lambda option: {"sandbox": "test"})
+            args = {"name": "one", "caption": "First picture"}
+            with server.Picture(call, "screenshot", args) as picture:
+                os.rename(shots, shots + ".old")
+                os.symlink(root, shots)
+                path = os.path.join(root, os.path.basename(picture.taking))
+                with open(path, "wb") as file:
+                    file.write(server.PNG_SIGNATURE + b"\0\0\0\rIHDR" + b"\0\0\0\1" * 2)
+                with self.assertRaises((server.Failure, OSError)):
+                    picture.result([], {})
+            self.assertTrue(os.path.isfile(path))
+            self.assertFalse(os.path.exists(os.path.join(root, "one.json")))
+
+
+class ToolListTest(unittest.TestCase):
+    def test_the_list_is_whole_before_any_sandbox_and_the_same_in_either_revision(self):
+        # Codex reads the list of tools once, as it starts, and takes no changed list. An agent
+        # may start before any sandbox runs. So the list is whole from the first request, with
+        # nothing running, and never depends on what runs. And it is the same whatever revision
+        # a client speaks: Claude Code asks server/discover first, without a handshake, and Codex
+        # sends initialize at 2025-06-18.
+        stateless = Session()
+        discovered = stateless.request("server/discover", {"_meta": STATELESS_META})["result"]
+        listed_stateless = stateless.request("tools/list", {"_meta": STATELESS_META})["result"]
+        stateless.close()
+
+        self.assertIn("2026-07-28", discovered["supportedVersions"])
+        self.assertEqual("complete", listed_stateless["resultType"])
+
+        handshake = Session()
+        initialized = handshake.request(
+            "initialize",
+            {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "ui-mcp-test", "version": "1"}},
+        )["result"]
+        listed_handshake = handshake.request("tools/list")["result"]
+        handshake.close()
+
+        self.assertEqual("2025-06-18", initialized["protocolVersion"])
+        self.assertFalse(initialized["capabilities"]["tools"]["listChanged"])
+
+        names = [tool["name"] for tool in listed_handshake["tools"]]
+
+        self.assertEqual(
+            [
+                "sandbox_open", "sandbox_close", "sandbox_list", "mcp_url",
+                "app_start", "app_restart", "app_stop", "app_logs",
+                "observe", "locate", "describe", "read", "perform", "settle", "screenshot",
+                "display_screenshot", "display_click", "display_type", "display_key",
+                "agent_call",
+            ],
+            names,
+        )
+        self.assertEqual(listed_handshake["tools"], listed_stateless["tools"])
+
+    def test_agent_tools_match_the_agent_schemas_and_descriptions(self):
+        # The broker used to hardcode its own copies of the agent's tool descriptions, which
+        # drifted behind SwingTools when query.state was added. Both schemas and descriptions must
+        # match the files the Swing agent's build writes and its tests hold to the running agent.
+        with open(AGENT_SCHEMAS, encoding="utf-8") as file:
+            schemas = json.load(file)
+        with open(AGENT_DESCRIPTIONS, encoding="utf-8") as file:
+            descriptions = json.load(file)
+
+        session = Session()
+        listed = session.request("tools/list", {"_meta": STATELESS_META})["result"]["tools"]
+        session.close()
+
+        by_name = {tool["name"]: tool for tool in listed}
+
+        for name, expected_description in descriptions.items():
+            tool = by_name[name]
+            prefix = f"The Swing agent's own {name}, in the application on the sandbox's display. "
+
+            self.assertTrue(tool["description"].startswith(prefix), name)
+            after_prefix = tool["description"][len(prefix):]
+
+            if name == "screenshot":
+                self.assertTrue(after_prefix.startswith(expected_description), name)
+            else:
+                self.assertEqual(expected_description, after_prefix, name)
+
+            agent_query = schemas[name].get("properties", {}).get("query")
+            if agent_query is not None:
+                self.assertEqual(agent_query, tool["inputSchema"]["properties"]["query"], name)
+
+    def test_tool_list_names_and_arguments_are_the_same_with_two_configs_and_with_none(self):
+        # Codex reads the MCP tool list once at startup and ignores dynamic changes. Tool
+        # names and argument schemas (names, types, patterns, required lists — never an enum
+        # for project names, since another branch may hold other names) must stay identical
+        # whether the repository holds config A, a different config B, or no ui-sandbox.json.
+        def list_signature(cwd):
+            session = Session(cwd=cwd)
+            try:
+                listed = session.request("tools/list", {"_meta": STATELESS_META})["result"]["tools"]
+            finally:
+                session.close()
+            return [(tool["name"], strip_descriptions(tool["inputSchema"])) for tool in listed]
+
+        with tempfile.TemporaryDirectory() as scratch:
+            proj_a = os.path.join(scratch, "proj-a")
+            proj_b = os.path.join(scratch, "proj-b")
+            proj_none = os.path.join(scratch, "proj-none")
+            for directory in (proj_a, proj_b, proj_none):
+                os.makedirs(directory)
+                subprocess.run(["git", "init", "--quiet", directory], check=True)
+
+            with open(os.path.join(proj_a, "ui-sandbox.json"), "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "name": "alpha",
+                        "image": "java-17",
+                        "apps": {"one": {"command": ["java", "-jar", "one.jar"], "java": "17"}},
+                        "services": {"db": {"directory": "svc/db"}},
+                    },
+                    handle,
+                )
+            with open(os.path.join(proj_b, "ui-sandbox.json"), "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "name": "beta",
+                        "image": "java-25",
+                        "apps": {
+                            "two": {"command": ["xclock"]},
+                            "three": {"command": ["java", "-jar", "three.jar"], "java": "25"},
+                        },
+                        "images": {"custom": {"directory": "img", "on": "java-25"}},
+                    },
+                    handle,
+                )
+
+            sig_a = list_signature(proj_a)
+            sig_b = list_signature(proj_b)
+            sig_none = list_signature(proj_none)
+
+            self.assertEqual(sig_a, sig_b)
+            self.assertEqual(sig_a, sig_none)
+
+            by_name = dict(sig_a)
+            self.assertEqual(["worktree", "name"], by_name["app_start"]["required"])
+            self.assertIn("java", by_name["app_start"]["properties"])
+            self.assertIn("command", by_name["app_start"]["properties"])
+            # Config-backed names keep patterns and must never become enums.
+            self.assertNotIn("enum", by_name["sandbox_open"]["properties"]["image"])
+            self.assertNotIn("enum", by_name["sandbox_open"]["properties"]["services"]["items"])
+            self.assertNotIn("enum", by_name["app_start"]["properties"]["name"])
+            self.assertNotIn("enum", by_name["agent_call"]["properties"]["tool"])
+
+    def test_instructions_and_descriptions_reflect_config_shorten_past_eight_and_fall_back_on_broken_config(self):
+        # Startup instructions and tool/argument descriptions must describe the project's
+        # recipes, services, images, idle tools, notes, and the base evidence rule; lists past
+        # eight items must shorten to names only pointing at `ui help`; and a broken
+        # ui-sandbox.json must fall back to generic text while printing the error on stderr.
+        with tempfile.TemporaryDirectory() as scratch:
+            # 1. Rich project config.
+            rich = os.path.join(scratch, "rich")
+            os.makedirs(rich)
+            subprocess.run(["git", "init", "--quiet", rich], check=True)
+            with open(os.path.join(rich, "ui-sandbox.json"), "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "name": "sample",
+                        "image": "extras",
+                        "apps": {
+                            "sample": {
+                                "description": "The sample Swing app.",
+                                "build": "mise exec -- ./gradlew :sample:jar",
+                                "command": ["java", "-jar", "sample.jar"],
+                                "java": "17",
+                                "idleTool": "sample_idle",
+                            },
+                            "xclock": {
+                                "description": "A native window.",
+                                "command": ["xclock"],
+                            },
+                        },
+                        "services": {
+                            "echo": {
+                                "directory": "services/echo",
+                                "address": "http://echo:8080/",
+                            }
+                        },
+                        "images": {
+                            "extras": {
+                                "directory": "docker/extras",
+                                "on": "java-17",
+                            }
+                        },
+                        "notes": ["The main window is named mainFrame."],
+                    },
+                    handle,
+                )
+
+            session = Session(cwd=rich, args=["--worktree", "."])
+            try:
+                init_res = session.request(
+                    "initialize",
+                    {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+                )["result"]
+                disc_res = session.request("server/discover", {"_meta": STATELESS_META})["result"]
+                tools_res = session.request("tools/list", {"_meta": STATELESS_META})["result"]["tools"]
+            finally:
+                session.close()
+
+            inst = init_res["instructions"]
+            self.assertEqual(inst, disc_res["instructions"])
+            self.assertIn("UI sandbox of sample", inst)
+            self.assertIn("- sample: The sample Swing app.", inst)
+            self.assertIn("Build it with: mise exec -- ./gradlew :sample:jar.", inst)
+            self.assertIn("Java 17, with the Swing agent.", inst)
+            self.assertIn("Idle tool: sample_idle.", inst)
+            self.assertIn("- xclock: A native window.", inst)
+            self.assertIn("services: echo (http://echo:8080/)", inst)
+            self.assertIn("extras (the default)", inst)
+            self.assertIn("A picture taken with name and caption is kept as evidence, with the commit it shows.", inst)
+            self.assertIn("Notes: The main window is named mainFrame.", inst)
+
+            by_name = {tool["name"]: tool for tool in tools_res}
+            self.assertIn("nested project", by_name["sandbox_open"]["inputSchema"]["properties"]["worktree"]["description"])
+            self.assertIn("echo (http://echo:8080/)", by_name["sandbox_open"]["inputSchema"]["properties"]["services"]["description"])
+            self.assertIn("extras (the default)", by_name["sandbox_open"]["inputSchema"]["properties"]["image"]["description"])
+            self.assertIn("sample", by_name["app_start"]["description"])
+            self.assertIn("sample, xclock", by_name["app_start"]["inputSchema"]["properties"]["name"]["description"])
+            self.assertIn("sample_idle", by_name["agent_call"]["description"])
+
+            # 2. Past eight apps/services/images shortens to names only + pointer to ui help.
+            many = os.path.join(scratch, "many")
+            os.makedirs(many)
+            subprocess.run(["git", "init", "--quiet", many], check=True)
+            with open(os.path.join(many, "ui-sandbox.json"), "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "name": "big",
+                        "apps": {
+                            f"app-{i}": {"command": ["true"], "description": f"Verbose app detail {i}"}
+                            for i in range(9)
+                        },
+                        "services": {
+                            f"svc-{i}": {"directory": f"s/{i}", "address": f"http://svc-{i}:8080/"}
+                            for i in range(9)
+                        },
+                        "images": {
+                            f"img-{i}": {"directory": f"i/{i}"}
+                            for i in range(9)
+                        },
+                    },
+                    handle,
+                )
+
+            session_many = Session(cwd=many)
+            try:
+                many_inst = session_many.request("server/discover", {"_meta": STATELESS_META})["result"]["instructions"]
+                many_tools = {
+                    tool["name"]: tool
+                    for tool in session_many.request("tools/list", {"_meta": STATELESS_META})["result"]["tools"]
+                }
+            finally:
+                session_many.close()
+
+            self.assertIn("app-0, app-1", many_inst)
+            self.assertNotIn("Verbose app detail 0", many_inst)
+            self.assertNotIn("http://svc-0:8080/", many_inst)
+            self.assertIn("tools/ui help", many_inst)
+            self.assertIn("tools/ui help", many_tools["app_start"]["description"])
+            self.assertIn("tools/ui help", many_tools["sandbox_open"]["inputSchema"]["properties"]["services"]["description"])
+            self.assertIn("tools/ui help", many_tools["sandbox_open"]["inputSchema"]["properties"]["image"]["description"])
+
+            # 3. Broken config falls back to generic instructions and prints the error on stderr.
+            broken = os.path.join(scratch, "broken")
+            os.makedirs(broken)
+            subprocess.run(["git", "init", "--quiet", broken], check=True)
+            with open(os.path.join(broken, "ui-sandbox.json"), "w", encoding="utf-8") as handle:
+                handle.write('{"name": "broken", "unknownKey": 1}\n')
+
+            session_broken = Session(cwd=broken, capture_stderr=True)
+            try:
+                broken_inst = session_broken.request("server/discover", {"_meta": STATELESS_META})["result"]["instructions"]
+                session_broken.process.stdin.close()
+                stderr_text = session_broken.process.stderr.read()
+                session_broken.process.wait(timeout=10)
+            finally:
+                session_broken.process.stdout.close()
+                session_broken.process.stderr.close()
+
+            self.assertIn("Tools for a worktree's UI sandbox", broken_inst)
+            self.assertIn('no key "unknownKey"', stderr_text)
+
+            # 4. Non-UTF-8 config falls back to generic instructions and prints the error on stderr.
+            bad_utf8 = os.path.join(scratch, "bad-utf8")
+            os.makedirs(bad_utf8)
+            subprocess.run(["git", "init", "--quiet", bad_utf8], check=True)
+            with open(os.path.join(bad_utf8, "ui-sandbox.json"), "wb") as handle:
+                handle.write(b'{"name":"\xff"}')
+
+            session_utf8 = Session(cwd=bad_utf8, args=["--worktree", "."], capture_stderr=True)
+            try:
+                utf8_inst = session_utf8.request("server/discover", {"_meta": STATELESS_META})["result"]["instructions"]
+                session_utf8.process.stdin.close()
+                utf8_err = session_utf8.process.stderr.read()
+                session_utf8.process.wait(timeout=10)
+            finally:
+                session_utf8.process.stdout.close()
+                session_utf8.process.stderr.close()
+
+            self.assertIn("Tools for a worktree's UI sandbox", utf8_inst)
+            self.assertIn("UTF-8", utf8_err)
+
+            # 5. Missing config falls back to generic instructions with a diagnostic on stderr.
+            missing = os.path.join(scratch, "missing")
+            os.makedirs(missing)
+            subprocess.run(["git", "init", "--quiet", missing], check=True)
+
+            session_missing = Session(cwd=missing, capture_stderr=True)
+            try:
+                missing_inst = session_missing.request("server/discover", {"_meta": STATELESS_META})["result"]["instructions"]
+                session_missing.process.stdin.close()
+                missing_err = session_missing.process.stderr.read()
+                session_missing.process.wait(timeout=10)
+            finally:
+                session_missing.process.stdout.close()
+                session_missing.process.stderr.close()
+
+            self.assertIn("Tools for a worktree's UI sandbox", missing_inst)
+            self.assertIn("ui-sandbox.json", missing_err)
+
+    def test_worktree_dot_starts_and_lists_tools_without_config_and_requires_config_on_project_calls(self):
+        # Starting `ui-mcp --worktree .` in a git checkout without ui-sandbox.json must still
+        # start and answer tools/list with the exact same 20 tools and schemas; only calls that
+        # need a project (such as sandbox_open) require ui-sandbox.json.
+        with tempfile.TemporaryDirectory() as scratch:
+            root = fake_checkout(scratch)
+            config_path = os.path.join(root, "ui-sandbox.json")
+            os.remove(config_path)
+
+            session_none = Session(cwd=root, args=["--worktree", "."])
+            try:
+                listed_none = session_none.request("tools/list", {"_meta": STATELESS_META})["result"]["tools"]
+                self.assertEqual(20, len(listed_none))
+
+                is_error, said = session_none.call("sandbox_open", {})
+                self.assertTrue(is_error, said)
+                self.assertIn("ui-sandbox.json", said)
+
+                # Once ui-sandbox.json exists, the same running server can serve project calls.
+                with open(config_path, "w", encoding="utf-8") as handle:
+                    handle.write('{"name": "fake"}\n')
+
+                is_error, said = session_none.call("sandbox_open", {})
+                self.assertFalse(is_error, said)
+            finally:
+                session_none.close()
+
+            session_with = Session(cwd=root, args=["--worktree", "."])
+            try:
+                listed_with = session_with.request("tools/list", {"_meta": STATELESS_META})["result"]["tools"]
+            finally:
+                session_with.close()
+
+            self.assertEqual(
+                [(t["name"], strip_descriptions(t["inputSchema"])) for t in listed_none],
+                [(t["name"], strip_descriptions(t["inputSchema"])) for t in listed_with],
+            )
+
+
+class ArgumentTest(unittest.TestCase):
+    def test_a_name_that_reaches_a_command_line_or_a_path_is_held_to_its_pattern_whole(self):
+        # A name goes to tools/ui as a word of its command line, and becomes a path there. Held
+        # to no pattern, app_stop took "--all" and stopped every application, app_logs took
+        # "--follow" and hung, and took "../" and read a log outside the sandbox's. Held to a
+        # pattern that ends with $, a name passed with a line end after it: Python's $, and
+        # not JSON Schema's, matches before one. Each is refused before anything runs.
+        session = Session()
+
+        for tool, arguments in (
+            ("app_logs", {"name": "../../../../../../etc/passwd"}),
+            ("app_stop", {"name": "sample\n"}),
+            ("observe", {"app": "--help"}),
+            ("agent_call", {"tool": "--tools"}),
+            ("display_screenshot", {"name": "picture\n", "caption": "A picture."}),
+        ):
+            with self.subTest(tool=tool, arguments=arguments):
+                is_error, said = session.call(tool, {"worktree": ROOT, **arguments})
+
+                self.assertTrue(is_error)
+                self.assertIn("does not match", said)
+
+        session.close()
+
+
+class RepositoryTest(unittest.TestCase):
+    def test_a_call_runs_the_tools_ui_only_of_a_worktree_that_git_lists(self):
+        # A call runs the tools/ui of the worktree it names, which must be one of this
+        # repository's. A directory with a .git file that names the repository's git directory
+        # is not one, though git says it is a worktree with that common directory. Nor is
+        # another repository, though a GIT_DIR in the server's environment made git say so,
+        # and say it of every directory. Neither directory's tools/ui runs.
+        common = subprocess.run(
+            ["git", "-C", ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+        with tempfile.TemporaryDirectory() as scratch:
+            ran = os.path.join(scratch, "ran")
+
+            def checkout(name):
+                directory = os.path.join(scratch, name)
+                os.makedirs(os.path.join(directory, "tools"))
+
+                with open(os.path.join(directory, "tools", "ui"), "w") as file:
+                    file.write(f"#!/bin/sh\necho \"$@\" >> '{ran}'\n")
+
+                os.chmod(os.path.join(directory, "tools", "ui"), 0o755)
+                with open(os.path.join(directory, "ui-sandbox.json"), "w") as file:
+                    file.write('{"name": "other"}\n')
+
+                return directory
+
+            other = checkout("other")
+            subprocess.run(["git", "init", "--quiet", other], check=True)
+
+            forged = checkout("forged")
+
+            with open(os.path.join(forged, ".git"), "w") as file:
+                file.write(f"gitdir: {common}\n")
+
+            session = Session(env={"GIT_DIR": os.path.join(other, ".git")})
+
+            for worktree in (other, forged):
+                with self.subTest(worktree=worktree):
+                    is_error, said = session.call("sandbox_close", {"worktree": worktree})
+
+                    self.assertTrue(is_error, said)
+
+            session.close()
+
+            self.assertFalse(os.path.exists(ran), "a tools/ui outside the repository ran")
+
+    def test_nested_project_with_config_is_addressed_over_mcp_while_plain_subdir_is_refused(self):
+        # The CLI can select a nested project directory that holds ui-sandbox.json inside
+        # a git worktree. MCP must accept such a nested project root (running the worktree's
+        # tools/ui with cwd set to the nested project) while still refusing ordinary
+        # subdirectories that have no ui-sandbox.json.
+        recording_ui = """#!/bin/sh
+pwd_now="$(pwd -P)"
+case "$1" in
+  status)
+    echo "sandbox:   nested-fake"
+    echo "root:      $pwd_now"
+    echo "state:     up"
+    echo 'desktop:   {"ready": true}'
+    ;;
+  up)
+    echo "$pwd_now" > "$pwd_now/ran-cwd.txt"
+    ;;
+esac
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = fake_checkout(scratch)
+            with open(os.path.join(root, "tools", "ui"), "w", encoding="utf-8") as handle:
+                handle.write(recording_ui)
+            os.chmod(os.path.join(root, "tools", "ui"), 0o755)
+
+            nested = os.path.join(root, "examples", "sub")
+            plain = os.path.join(root, "examples", "plain")
+            in_build_ui = os.path.join(root, "build", "ui", "fake-sandbox", "planted")
+            escaped_cfg = os.path.join(root, "examples", "escaped")
+            nested_marker = os.path.join(scratch, "nested-ui-ran")
+            os.makedirs(os.path.join(nested, "tools"))
+            os.makedirs(plain)
+            os.makedirs(os.path.join(in_build_ui, "tools"))
+            os.makedirs(escaped_cfg)
+            with open(os.path.join(nested, "ui-sandbox.json"), "w", encoding="utf-8") as handle:
+                handle.write('{"name": "sub"}\n')
+            # A tools/ui inside a nested project must NEVER be executed by the broker.
+            nested_ui = os.path.join(nested, "tools", "ui")
+            with open(nested_ui, "w", encoding="utf-8") as handle:
+                handle.write(f"#!/bin/sh\necho ran > '{nested_marker}'\n")
+            os.chmod(nested_ui, 0o755)
+            # A config and wrapper planted under build/ui/ must be refused outright.
+            with open(os.path.join(in_build_ui, "ui-sandbox.json"), "w", encoding="utf-8") as handle:
+                handle.write('{"name": "planted"}\n')
+            planted_ui = os.path.join(in_build_ui, "tools", "ui")
+            with open(planted_ui, "w", encoding="utf-8") as handle:
+                handle.write(f"#!/bin/sh\necho planted > '{nested_marker}'\n")
+            os.chmod(planted_ui, 0o755)
+            # A nested project's ui-sandbox.json symlinking outside the nested project is refused.
+            os.symlink(os.path.join(root, "ui-sandbox.json"), os.path.join(escaped_cfg, "ui-sandbox.json"))
+
+            session = Session(cwd=root)
+            try:
+                is_error, said = session.call("sandbox_open", {"worktree": nested})
+                self.assertFalse(is_error, said)
+                self.assertEqual(nested, json.loads(said)["root"])
+
+                is_error, said = session.call("sandbox_open", {"worktree": plain})
+                self.assertTrue(is_error, said)
+                self.assertIn("not a project root", said)
+
+                is_error, said = session.call("sandbox_open", {"worktree": in_build_ui})
+                self.assertTrue(is_error, said)
+                self.assertIn("build/ui/", said)
+
+                is_error, said = session.call("sandbox_open", {"worktree": escaped_cfg})
+                self.assertTrue(is_error, said)
+                self.assertIn("resolves outside the project", said)
+            finally:
+                session.close()
+
+            self.assertFalse(os.path.exists(nested_marker), "nested or build/ui tools/ui executed")
+            with open(os.path.join(nested, "ran-cwd.txt"), encoding="utf-8") as handle:
+                self.assertEqual(nested, handle.read().strip())
+
+
+class StartRecordTest(unittest.TestCase):
+    def test_a_start_is_known_by_its_process_and_not_by_its_number(self):
+        # sandbox_open finds the tools/ui up it started in a record, and waits while it runs;
+        # sandbox_close signals its process group. The record outlives the up, and its number
+        # is given to another process. Known by its number alone, pid 1, which this user can't
+        # signal, kept sandbox_open answering starting for ever, and a reused number would
+        # have had sandbox_close end another program. A start is its number, the moment its
+        # process began, and its command line.
+        server = server_module()
+
+        with tempfile.TemporaryDirectory() as root:
+            opening = server.Opening(types.SimpleNamespace(root=root), "sandbox")
+            os.makedirs(opening.directory)
+
+            other = subprocess.Popen(["sleep", "30"])
+
+            try:
+                itself = server.process_of(other.pid)
+                record = {"id": "0123456789abcdef", "pid": other.pid, "process": itself}
+
+                self.assertTrue(opening.running(record))
+
+                for pid, process in (
+                    (1, itself),
+                    (other.pid, "Thu Jan  1 00:00:00 1970" + itself[24:]),
+                    (other.pid, itself[:24] + " sh -c an up that has ended"),
+                ):
+                    with self.subTest(pid=pid, process=process):
+                        self.assertFalse(opening.running({**record, "pid": pid, "process": process}))
+            finally:
+                other.kill()
+                other.wait()
+
+
+FAKE_UI = """#!/bin/sh
+# A tools/ui with no Docker: the sandbox is a file, and each up is a line of ups.
+here="$(cd "$(dirname "$0")/.." && pwd -P)"
+
+case "$1" in
+  status)
+    echo "sandbox:   fake"
+    echo "root:      $here"
+    [ -f "$here/up" ] || { echo "state:     down"; exit 1; }
+    echo "state:     up"
+    echo 'desktop:   {"ready": true}'
+    ;;
+  up)
+    shift
+    echo "$*" >> "$here/ups"
+    [ -f "$here/up" ] || sleep 2
+    touch "$here/up"
+    ;;
+esac
+"""
+
+
+def fake_checkout(scratch):
+    """A repository whose tools/ui is FAKE_UI and that holds ui-sandbox.json."""
+    root = os.path.join(scratch, "checkout")
+    os.makedirs(os.path.join(root, "tools"))
+
+    with open(os.path.join(root, "tools", "ui"), "w") as file:
+        file.write(FAKE_UI)
+
+    os.chmod(os.path.join(root, "tools", "ui"), 0o755)
+    with open(os.path.join(root, "ui-sandbox.json"), "w") as file:
+        file.write('{"name": "fake"}\n')
+    subprocess.run(["git", "init", "--quiet", root], check=True)
+
+    return os.path.realpath(root)
+
+
+class OpenTest(unittest.TestCase):
+    def test_a_second_open_joins_an_in_flight_up_without_starting_a_second_one(self):
+        # An open that comes while another's tools/ui up runs waits for that up and never
+        # crosses it: both calls see the sandbox come up and tools/ui up runs only once.
+        with tempfile.TemporaryDirectory() as scratch:
+            root = fake_checkout(scratch)
+            ups = os.path.join(root, "ups")
+            session = Session(cwd=root)
+
+            def open_sandbox(identifier, arguments):
+                session.send(
+                    {
+                        "jsonrpc": "2.0", "id": identifier, "method": "tools/call",
+                        "params": {"name": "sandbox_open", "arguments": {"worktree": root, **arguments}},
+                    }
+                )
+
+            open_sandbox("first", {})
+
+            for _ in range(100):
+                if os.path.exists(ups):
+                    break
+                time.sleep(0.05)
+
+            open_sandbox("second", {})
+            answers = {answer["id"]: answer["result"] for answer in (session.receive(), session.receive())}
+            session.close()
+
+            with open(ups) as file:
+                started = file.read().splitlines()
+
+        for identifier in ("first", "second"):
+            result = answers[identifier]
+            self.assertFalse(result["isError"], result)
+            self.assertEqual("up", json.loads(result["content"][0]["text"])["state"])
+
+        self.assertEqual(["--size 1280x800"], started)
+
+    def test_an_open_that_joins_an_up_without_its_services_starts_them_after(self):
+        # When a second sandbox_open asks for services while a first open without them is in
+        # flight, the second call waits for the first open to finish, notes that its services
+        # were not requested, and starts them in a follow-up `tools/ui up --service ...`.
+        service_ui = """#!/bin/sh
+here="$(cd "$(dirname "$0")/.." && pwd -P)"
+cmd="$1"
+shift
+case "$cmd" in
+  status)
+    echo "sandbox:   fake"
+    echo "root:      $here"
+    [ -f "$here/up" ] || { echo "state:     down"; exit 1; }
+    echo "state:     up"
+    echo 'desktop:   {"ready": true}'
+    if [ -f "$here/svc-echo" ]; then
+      echo 'service:   {"name": "echo", "state": "running", "address": "http://echo:8080/"}'
+    fi
+    ;;
+  up)
+    echo "$*" >> "$here/ups"
+    [ -f "$here/up" ] || sleep 2
+    touch "$here/up"
+    for word in "$@"; do
+      [ "$word" != "echo" ] || touch "$here/svc-echo"
+    done
+    ;;
+  down)
+    echo "$*" >> "$here/downs"
+    rm -f "$here/up" "$here/svc-echo"
+    ;;
+  service)
+    if [ "$1" = "logs" ]; then
+      echo "service-log-for-$2"
+    fi
+    ;;
+esac
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = fake_checkout(scratch)
+            ui_path = os.path.join(root, "tools", "ui")
+            with open(ui_path, "w", encoding="utf-8") as handle:
+                handle.write(service_ui)
+            os.chmod(ui_path, 0o755)
+            ups = os.path.join(root, "ups")
+
+            session = Session(cwd=root)
+            try:
+                def send_open(identifier, arguments):
+                    session.send(
+                        {
+                            "jsonrpc": "2.0", "id": identifier, "method": "tools/call",
+                            "params": {"name": "sandbox_open", "arguments": {"worktree": root, **arguments}},
+                        }
+                    )
+
+                send_open("first", {})
+                for _ in range(100):
+                    if os.path.exists(ups):
+                        break
+                    time.sleep(0.05)
+
+                send_open("second", {"services": ["echo"]})
+                answers = {answer["id"]: answer["result"] for answer in (session.receive(), session.receive())}
+
+                is_error, logs_text = session.call("app_logs", {"worktree": root, "service": "echo"})
+                self.assertFalse(is_error, logs_text)
+                self.assertIn("service-log-for-echo", logs_text)
+
+                is_error, both_err = session.call("app_logs", {"worktree": root, "name": "app", "service": "echo"})
+                self.assertTrue(is_error)
+                self.assertIn("not both", both_err)
+            finally:
+                session.close()
+
+            with open(ups, encoding="utf-8") as handle:
+                started = handle.read().splitlines()
+
+        self.assertEqual(["--size 1280x800", "--size 1280x800 --service echo"], started)
+        second = json.loads(answers["second"]["content"][0]["text"])
+        self.assertEqual([{"name": "echo", "state": "running", "address": "http://echo:8080/"}], second["services"])
+        self.assertTrue(any("echo" in note for note in second.get("notes", [])), second)
+
+    def test_sandbox_open_forwards_image_and_checks_image_when_joining(self):
+        # sandbox_open accepts `image` (a base or project image name), passes `--image <name>`
+        # to tools/ui up, and if a second overlapping open requests a different image while the
+        # first open is in flight, it waits for the first open and then runs a follow-up
+        # `tools/ui up --image <requested>` so tools/ui confirms the image or fails clearly.
+        image_ui = """#!/bin/sh
+here="$(cd "$(dirname "$0")/.." && pwd -P)"
+cmd="$1"
+shift
+case "$cmd" in
+  status)
+    echo "sandbox:   fake"
+    echo "root:      $here"
+    [ -f "$here/up" ] || { echo "state:     down"; exit 1; }
+    running="$(cat "$here/up")"
+    echo "state:     up"
+    echo "images:    ui-sandbox-fake-image-$running:0123456789abcdef"
+    echo 'desktop:   {"ready": true}'
+    ;;
+  up)
+    echo "$*" >> "$here/ups"
+    req=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "--image" ]; then
+        req="$2"
+        shift 2
+      else
+        shift
+      fi
+    done
+    if [ ! -f "$here/up" ]; then
+      sleep 2
+      printf '%s\n' "${req:-desktop}" > "$here/up"
+    else
+      running="$(cat "$here/up")"
+      if [ -n "$req" ] && [ "$req" != "$running" ]; then
+        echo "ui: the sandbox runs $running, not $req: 'tools/ui down', then 'tools/ui up --image $req'" >&2
+        exit 1
+      fi
+    fi
+    ;;
+esac
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = fake_checkout(scratch)
+            ui_path = os.path.join(root, "tools", "ui")
+            with open(ui_path, "w", encoding="utf-8") as handle:
+                handle.write(image_ui)
+            os.chmod(ui_path, 0o755)
+            ups = os.path.join(root, "ups")
+
+            session = Session(cwd=root)
+            try:
+                def send_open(identifier, image):
+                    session.send(
+                        {
+                            "jsonrpc": "2.0", "id": identifier, "method": "tools/call",
+                            "params": {"name": "sandbox_open", "arguments": {"worktree": root, "image": image}},
+                        }
+                    )
+
+                send_open("first", "alpha")
+                for _ in range(100):
+                    if os.path.exists(ups):
+                        break
+                    time.sleep(0.05)
+
+                send_open("second", "beta")
+                answers = {answer["id"]: answer["result"] for answer in (session.receive(), session.receive())}
+            finally:
+                session.close()
+
+            self.assertFalse(answers["first"]["isError"], answers["first"])
+            first_payload = json.loads(answers["first"]["content"][0]["text"])
+            self.assertEqual("ui-sandbox-fake-image-alpha:0123456789abcdef", first_payload["images"])
+
+            self.assertTrue(answers["second"]["isError"], answers["second"])
+            second_text = answers["second"]["content"][0]["text"]
+            self.assertIn("alpha", second_text)
+            self.assertIn("beta", second_text)
+
+            with open(ups, encoding="utf-8") as handle:
+                self.assertEqual(
+                    ["--size 1280x800 --image alpha", "--size 1280x800 --image beta"],
+                    handle.read().splitlines(),
+                )
+
+    def test_sandbox_open_share_answers_share_or_share_error_without_failing_open(self):
+        # sandbox_open with share: true runs `tools/ui watch --share` after the sandbox is up
+        # and returns `share` on success, or `shareError` on exit failure or timeout — without
+        # failing the sandbox_open call itself (while explicit cancellation still cancels).
+        # The share credential must never leak into broker logs, protocol traces, or MCP
+        # sandbox_open/sandbox_list answers that did not request a share.
+        share_ui = """#!/bin/sh
+here="$(cd "$(dirname "$0")/.." && pwd -P)"
+cmd="$1"
+shift
+case "$cmd" in
+  status)
+    echo "sandbox:   fake"
+    echo "root:      $here"
+    [ -f "$here/up" ] || { echo "state:     down"; exit 1; }
+    echo "state:     up"
+    echo 'desktop:   {"ready": true}'
+    echo "share:     http://box.tailnet.ts.net:41000/vnc.html?autoconnect=1&view_only=1&resize=scale#password=abcd1234"
+    ;;
+  up)
+    touch "$here/up"
+    echo "share:     http://box.tailnet.ts.net:41000/vnc.html?autoconnect=1&view_only=1&resize=scale#password=abcd1234"
+    ;;
+  watch)
+    if [ "$1" = "--share" ]; then
+      if [ -f "$here/slow-share" ]; then
+        sleep 30
+        exit 1
+      fi
+      if [ -f "$here/fail-share" ]; then
+        echo "ui: watch --share needs tailscale running" >&2
+        exit 1
+      fi
+      echo "http://box.tailnet.ts.net:41000/vnc.html?autoconnect=1&view_only=1&resize=scale#password=abcd1234"
+    fi
+    ;;
+esac
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = fake_checkout(scratch)
+            ui_path = os.path.join(root, "tools", "ui")
+            with open(ui_path, "w", encoding="utf-8") as handle:
+                handle.write(share_ui)
+            os.chmod(ui_path, 0o755)
+            trace_path = os.path.join(scratch, "trace.jsonl")
+
+            session = Session(cwd=root, args=["--trace", trace_path])
+            try:
+                is_error, said = session.call("sandbox_open", {"worktree": root, "share": True})
+                self.assertFalse(is_error, said)
+                data = json.loads(said)
+                self.assertEqual(
+                    "http://box.tailnet.ts.net:41000/vnc.html?autoconnect=1&view_only=1&resize=scale#password=abcd1234",
+                    data.get("share"),
+                )
+                self.assertNotIn("shareError", data)
+
+                # Ordinary sandbox_open without share: true must not include the share credential.
+                is_error, said = session.call("sandbox_open", {"worktree": root})
+                self.assertFalse(is_error, said)
+                data = json.loads(said)
+                self.assertNotIn("share", data)
+                self.assertNotIn("abcd1234", said)
+
+                # sandbox_list with a worktree must not include the share credential either.
+                is_error, said = session.call("sandbox_list", {"worktree": root})
+                self.assertFalse(is_error, said)
+                listed = json.loads(said)
+                self.assertNotIn("share", listed.get("status", {}))
+                self.assertNotIn("abcd1234", said)
+
+                # Nonzero watch --share returns shareError without leaking status's share URL.
+                open(os.path.join(root, "fail-share"), "w", encoding="utf-8").close()
+                is_error, said = session.call("sandbox_open", {"worktree": root, "share": True})
+                self.assertFalse(is_error, said)
+                data = json.loads(said)
+                self.assertNotIn("share", data)
+                self.assertIn("needs tailscale running", data.get("shareError", ""))
+                os.remove(os.path.join(root, "fail-share"))
+            finally:
+                session.close()
+
+            # Broker log must be 0600 and contain no share password.
+            broker_dir = os.path.join(root, "build", "ui", ".broker", "fake")
+            logs = [f for f in os.listdir(broker_dir) if f.endswith(".log")]
+            self.assertTrue(logs)
+            for name in logs:
+                log_path = os.path.join(broker_dir, name)
+                self.assertEqual(0o600, os.stat(log_path).st_mode & 0o777)
+                with open(log_path, encoding="utf-8") as handle:
+                    log_text = handle.read()
+                self.assertNotIn("abcd1234", log_text)
+                self.assertIn("#password=<redacted>", log_text)
+
+            # Protocol trace must not contain the share password either.
+            with open(trace_path, encoding="utf-8") as handle:
+                trace_text = handle.read()
+            self.assertNotIn("abcd1234", trace_text)
+            self.assertIn("#password=<redacted>", trace_text)
+
+            # A slow optional share that times out still returns the open sandbox with shareError,
+            # while an explicit cancel still raises Cancelled. The call has 6 s: sandbox_open answers
+            # "starting" once 3 s or less are left, so a shorter call races the open's own runner
+            # (it lost on a loaded CI runner). The share then times out on what is left.
+            server = server_module()
+            open(os.path.join(root, "slow-share"), "w", encoding="utf-8").close()
+            slow_srv = server.Server(root, 6, None)
+            slow_call = server.Call(slow_srv, None)
+            slow_call.arguments = {"worktree": root, "share": True}
+            slow_res = slow_srv.tool_sandbox_open(slow_call, "sandbox_open")
+            self.assertFalse(slow_res.get("isError", False))
+            slow_data = json.loads(slow_res["content"][0]["text"])
+            self.assertEqual("up", slow_data.get("state"))
+            self.assertNotIn("share", slow_data)
+            self.assertIn("did not finish", slow_data.get("shareError", ""))
+
+            cancel_srv = server.Server(root, 10, None)
+            cancel_call = server.Call(cancel_srv, None)
+            cancel_call.arguments = {"worktree": root, "share": True}
+            timer = threading.Timer(0.3, cancel_call.cancel)
+            timer.start()
+            try:
+                with self.assertRaises(server.Cancelled):
+                    cancel_srv.tool_sandbox_open(cancel_call, "sandbox_open")
+            finally:
+                timer.cancel()
+
+
+class CancellationTest(unittest.TestCase):
+    def test_a_cancellation_that_comes_straight_after_its_call_cancels_it(self):
+        # A client may cancel a call as soon as it has sent it. With each message handled on a
+        # thread of its own, the cancellation could be handled before its call was known, and
+        # was dropped, and the call answered. A call that is cancelled is not answered.
+        session = Session()
+        session.send(
+            {"jsonrpc": "2.0", "id": "cancelled", "method": "tools/call", "params": {"name": "sandbox_list", "arguments": {}}},
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "cancelled"}},
+            {"jsonrpc": "2.0", "id": "after", "method": "ping"},
+        )
+
+        self.assertEqual("after", session.receive()["id"])
+        self.assertIsNone(session.receive(seconds=3))
+
+        session.close()
+
+
+class DockerTest(unittest.TestCase):
+    def test_a_sandbox_is_down_only_when_docker_says_so(self):
+        # A Docker that does not answer lists no containers. tools/ui took that for a sandbox
+        # that is down, and sandbox_close answered down while the sandbox ran on. A Docker out
+        # of reach is a failure, and no sandbox_close answers down without Docker's word.
+        with tempfile.TemporaryDirectory() as scratch:
+            session = Session(env={"DOCKER_HOST": f"unix://{scratch}/no-docker.sock"})
+            is_error, said = session.call("sandbox_close", {"worktree": ROOT})
+            session.close()
+
+        self.assertTrue(is_error, said)
+        self.assertNotIn('"down"', said)
+
+
+class AppEnvTest(unittest.TestCase):
+    def test_app_start_env_values_stay_off_command_lines_and_isolated_in_transit(self):
+        # Application environment entries may hold credentials. Passing --env KEY=VALUE puts
+        # the value in ps/argv, and setting bare KEY in tools/ui's environment could hijack
+        # host variables such as DOCKER_HOST. Only --env KEY goes on argv; values travel in
+        # UI_SANDBOX_APP_ENV_<KEY>.
+        recording_ui = """#!/usr/bin/env python3
+import json, os, sys
+here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+with open(os.path.join(here, "captured.json"), "w", encoding="utf-8") as handle:
+    json.dump({"argv": sys.argv[1:], "env": dict(os.environ)}, handle)
+print(json.dumps({"name": "demo", "pid": 42, "log": "/tmp/demo.log", "agent": None}))
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = fake_checkout(scratch)
+            ui_path = os.path.join(root, "tools", "ui")
+            with open(ui_path, "w", encoding="utf-8") as handle:
+                handle.write(recording_ui)
+            os.chmod(ui_path, 0o755)
+
+            session = Session(cwd=root)
+            try:
+                is_error, said = session.call(
+                    "app_start",
+                    {
+                        "worktree": root,
+                        "name": "demo",
+                        "env": {
+                            "APP_SECRET": "top-secret-token",
+                            "EMPTY_VAR": "",
+                            "MULTILINE": "line1\nline2",
+                            "DOCKER_HOST": "tcp://container-only:2375",
+                        },
+                        "command": ["true"],
+                    },
+                )
+                self.assertFalse(is_error, said)
+
+                is_error, said = session.call(
+                    "app_start",
+                    {
+                        "worktree": root,
+                        "name": "demo",
+                        "env": {"JAVA_HOME": "/opt/java/25"},
+                        "command": ["true"],
+                    },
+                )
+                self.assertTrue(is_error, said)
+                self.assertIn("JAVA_HOME", said)
+
+                is_error, said = session.call(
+                    "app_start",
+                    {
+                        "worktree": root,
+                        "name": "demo",
+                        "env": {"UI_SANDBOX_BACKEND": "macos"},
+                        "command": ["true"],
+                    },
+                )
+                self.assertTrue(is_error, said)
+                self.assertIn("UI_SANDBOX_BACKEND", said)
+            finally:
+                session.close()
+
+            with open(os.path.join(root, "captured.json"), encoding="utf-8") as handle:
+                captured = json.load(handle)
+
+        argv = captured["argv"]
+        env = captured["env"]
+        self.assertNotIn("top-secret-token", " ".join(argv))
+        self.assertNotIn("line1\nline2", " ".join(argv))
+        self.assertNotIn("tcp://container-only:2375", " ".join(argv))
+        for key in ("APP_SECRET", "EMPTY_VAR", "MULTILINE", "DOCKER_HOST"):
+            idx = argv.index(key)
+            self.assertEqual("--env", argv[idx - 1])
+        self.assertEqual("top-secret-token", env["UI_SANDBOX_APP_ENV_APP_SECRET"])
+        self.assertEqual("", env["UI_SANDBOX_APP_ENV_EMPTY_VAR"])
+        self.assertEqual("line1\nline2", env["UI_SANDBOX_APP_ENV_MULTILINE"])
+        self.assertEqual("tcp://container-only:2375", env["UI_SANDBOX_APP_ENV_DOCKER_HOST"])
+        self.assertNotIn("APP_SECRET", env)
+        self.assertNotEqual("tcp://container-only:2375", env.get("DOCKER_HOST"))
+
+    def test_app_start_without_command_invokes_recipe_and_forwards_java(self):
+        # When app_start omits command, ui-mcp must invoke tools/ui app start <name> without `--`
+        # so the worktree's own tools/ui runs the configured recipe, forwarding --java if given.
+        recording_ui = """#!/usr/bin/env python3
+import json, os, sys
+here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+with open(os.path.join(here, "captured.json"), "w", encoding="utf-8") as handle:
+    json.dump({"argv": sys.argv[1:]}, handle)
+print(json.dumps({"name": "demo", "recipe": "demo", "pid": 42, "log": "/tmp/demo.log", "agent": None}))
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = fake_checkout(scratch)
+            ui_path = os.path.join(root, "tools", "ui")
+            with open(ui_path, "w", encoding="utf-8") as handle:
+                handle.write(recording_ui)
+            os.chmod(ui_path, 0o755)
+
+            session = Session(cwd=root)
+            try:
+                is_error, said = session.call(
+                    "app_start",
+                    {"worktree": root, "name": "demo", "java": "21"},
+                )
+                self.assertFalse(is_error, said)
+                self.assertEqual("demo", json.loads(said)["recipe"])
+            finally:
+                session.close()
+
+            with open(os.path.join(root, "captured.json"), encoding="utf-8") as handle:
+                argv = json.load(handle)["argv"]
+
+        self.assertEqual(["app", "start", "demo", "--java", "21"], argv)
+
+    def test_mcp_url_includes_settings_only_when_configured_and_app_start_forwards_mcp(self):
+        # mcp_url runs `tools/ui mcp --json` and omits `settings` when empty, while including it
+        # when the project renders recipe MCP settings. app_start forwards `--mcp` when requested.
+        recording_ui = """#!/usr/bin/env python3
+import json, os, sys
+here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if sys.argv[1:] == ["mcp", "--json"]:
+    mode = open(os.path.join(here, "mcp-mode"), encoding="utf-8").read().strip()
+    settings = {"demo": os.path.join(here, "mcp.json")} if mode == "with" else {}
+    print(json.dumps({"url": "http://127.0.0.1:41234/mcp", "port": 41234, "settings": settings}))
+    sys.exit(0)
+with open(os.path.join(here, "captured.json"), "w", encoding="utf-8") as handle:
+    json.dump({"argv": sys.argv[1:]}, handle)
+print(json.dumps({"name": "demo", "pid": 42, "log": "/tmp/demo.log", "agent": None, "mcp": {"url": "http://127.0.0.1:41234/mcp", "port": 41234}}))
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = fake_checkout(scratch)
+            ui_path = os.path.join(root, "tools", "ui")
+            with open(ui_path, "w", encoding="utf-8") as handle:
+                handle.write(recording_ui)
+            os.chmod(ui_path, 0o755)
+
+            session = Session(cwd=root)
+            try:
+                with open(os.path.join(root, "mcp-mode"), "w", encoding="utf-8") as handle:
+                    handle.write("without\n")
+                is_error, said = session.call("mcp_url", {"worktree": root})
+                self.assertFalse(is_error, said)
+                self.assertEqual({"url": "http://127.0.0.1:41234/mcp", "port": 41234}, json.loads(said))
+
+                with open(os.path.join(root, "mcp-mode"), "w", encoding="utf-8") as handle:
+                    handle.write("with\n")
+                is_error, said = session.call("mcp_url", {"worktree": root})
+                self.assertFalse(is_error, said)
+                self.assertEqual(
+                    {
+                        "url": "http://127.0.0.1:41234/mcp",
+                        "port": 41234,
+                        "settings": {"demo": os.path.join(root, "mcp.json")},
+                    },
+                    json.loads(said),
+                )
+
+                is_error, said = session.call("app_start", {"worktree": root, "name": "demo", "mcp": True})
+                self.assertFalse(is_error, said)
+                self.assertEqual(41234, json.loads(said)["mcp"]["port"])
+            finally:
+                session.close()
+
+            with open(os.path.join(root, "captured.json"), encoding="utf-8") as handle:
+                argv = json.load(handle)["argv"]
+        self.assertEqual(["app", "start", "demo", "--mcp"], argv)
+
+
+class MiseAndHomeTest(unittest.TestCase):
+    def test_tools_ui_runs_without_mise_shim_variables(self):
+        # A mise shim sets __MISE_SHIM=1 in the server's environment. Inherited by a worktree's
+        # tools/ui wrapper, it stops `mise exec` from auto-installing the worktree's pinned
+        # ui-sandbox version. Both Call.ui and Opening.start must strip every __MISE_* variable.
+        # Use /bin/sh (not `env python3`, which may itself be a mise shim on the host) so the
+        # fake tools/ui records the exact environment ui-mcp passed to it.
+        recording_ui = """#!/bin/sh
+here="$(cd "$(dirname "$0")/.." && pwd -P)"
+cmd="$1"
+env | grep '^__MISE_' > "$here/env-$cmd.txt" || true
+case "$cmd" in
+  status)
+    echo "sandbox:   fake"
+    echo "root:      $here"
+    if [ -f "$here/up" ]; then
+      echo "state:     up"
+      echo 'desktop:   {"ready": true}'
+    else
+      echo "state:     down"
+      exit 1
+    fi
+    ;;
+  up)
+    touch "$here/up"
+    ;;
+  app)
+    echo '{"name":"demo","pid":42,"log":"/tmp/demo.log","agent":null}'
+    ;;
+esac
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            root = fake_checkout(scratch)
+            ui_path = os.path.join(root, "tools", "ui")
+            with open(ui_path, "w", encoding="utf-8") as handle:
+                handle.write(recording_ui)
+            os.chmod(ui_path, 0o755)
+
+            session = Session(
+                cwd=root,
+                env={"__MISE_SHIM": "1", "__MISE_TEST_MARKER": "leaked"},
+            )
+            try:
+                is_error, said = session.call("sandbox_open", {"worktree": root})
+                self.assertFalse(is_error, said)
+                is_error, said = session.call(
+                    "app_start",
+                    {"worktree": root, "name": "demo", "command": ["true"]},
+                )
+                self.assertFalse(is_error, said)
+            finally:
+                session.close()
+
+            for cmd in ("up", "status", "app"):
+                with open(os.path.join(root, f"env-{cmd}.txt"), encoding="utf-8") as handle:
+                    self.assertEqual("", handle.read().strip(), f"__MISE_* leaked into tools/ui {cmd}")
+
+    def test_release_home_loads_lib_schemas_and_serves_startup_repository(self):
+        # Unpacked by mise outside any git repository, ui-mcp loads agent schemas from
+        # lib/swing-agent/ (identified by lib/ui-sandbox/VERSION), serves the startup directory's
+        # git repository, and refuses a worktree without ui-sandbox.json.
+        with tempfile.TemporaryDirectory() as scratch:
+            release = os.path.join(scratch, "release")
+            os.makedirs(os.path.join(release, "bin"))
+            os.makedirs(os.path.join(release, "lib", "ui-sandbox"))
+            os.makedirs(os.path.join(release, "lib", "swing-agent"))
+            release_server = os.path.join(release, "bin", "ui-mcp")
+            shutil.copy(SERVER, release_server)
+            for module in ("config.py", "capture.py"):
+                shutil.copy(os.path.join(ROOT, "lib", "ui-sandbox", module), os.path.join(release, "lib", "ui-sandbox"))
+            with open(os.path.join(release, "lib", "ui-sandbox", "VERSION"), "w", encoding="utf-8") as handle:
+                handle.write("0.2.3-rc.1\n")
+            shutil.copy(AGENT_SCHEMAS, os.path.join(release, "lib", "swing-agent", "tool-schemas.json"))
+            shutil.copy(AGENT_DESCRIPTIONS, os.path.join(release, "lib", "swing-agent", "tool-descriptions.json"))
+
+            project = fake_checkout(scratch)
+            session = Session(server=release_server, cwd=project)
+            try:
+                # Both wire revisions identify the installed release, including prereleases.
+                hello = session.request("initialize", {})["result"]
+                self.assertEqual("0.2.3-rc.1", hello["serverInfo"]["version"])
+                info = session.request("server/discover", {"_meta": STATELESS_META})["result"]["_meta"]
+                self.assertEqual("0.2.3-rc.1", info["io.modelcontextprotocol/serverInfo"]["version"])
+
+                listed = session.request("tools/list", {"_meta": STATELESS_META})["result"]["tools"]
+                self.assertIn("observe", [tool["name"] for tool in listed])
+
+                is_error, said = session.call("sandbox_open", {"worktree": project})
+                self.assertFalse(is_error, said)
+
+                os.remove(os.path.join(project, "ui-sandbox.json"))
+                is_error, said = session.call("sandbox_open", {"worktree": project})
+                self.assertTrue(is_error, said)
+                self.assertIn("ui-sandbox.json", said)
+            finally:
+                session.close()
+
+    def test_bare_checkout_wrapper_starts_outside_git_and_ignores_cdpath(self):
+        # Clients started outside git register `<main checkout>/tools/ui-mcp` with no flags.
+        # The checkout wrapper must enter its repository before launching bin/ui-mcp so the
+        # server starts cleanly outside git, and must tolerate an exported CDPATH.
+        wrapper = os.path.join(ROOT, "tools", "ui-mcp")
+        with tempfile.TemporaryDirectory() as non_git:
+            session = Session(server=wrapper, cwd=non_git, env={"CDPATH": "."})
+            try:
+                listed = session.request("tools/list", {"_meta": STATELESS_META})["result"]["tools"]
+                self.assertEqual(20, len(listed))
+            finally:
+                session.close()
+            self.assertEqual(0, session.process.returncode)
+
+        ran = subprocess.run(
+            ["tools/ui-mcp", "--help"],
+            cwd=ROOT,
+            env={**os.environ, "CDPATH": "."},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, ran.returncode, ran.stderr)
+
+
+class BackendTest(unittest.TestCase):
+    def test_a_missing_vm_backend_fails_with_a_clear_message(self):
+        # The UI_SANDBOX_BACKEND switch stays in place until the VM backends arrive, so
+        # selecting macos or windows before its script exists under lib/backends/ must fail
+        # clearly rather than leaking a raw Python FileNotFoundError or silently returning an
+        # empty list. Run against an isolated home and repository fixture.
+        with tempfile.TemporaryDirectory() as scratch:
+            root = fake_checkout(scratch)
+            home = os.path.join(scratch, "home")
+            os.makedirs(os.path.join(home, "bin"))
+            os.makedirs(os.path.join(home, "lib", "ui-sandbox"))
+            os.makedirs(os.path.join(home, "swing-agent", "docs"))
+            shutil.copy(os.path.join(ROOT, "bin", "ui"), os.path.join(home, "bin", "ui"))
+            for module in ("config.py", "capture.py"):
+                shutil.copy(os.path.join(ROOT, "lib", "ui-sandbox", module), os.path.join(home, "lib", "ui-sandbox"))
+            shutil.copy(SERVER, os.path.join(home, "bin", "ui-mcp"))
+            shutil.copy(AGENT_SCHEMAS, os.path.join(home, "swing-agent", "docs"))
+            shutil.copy(AGENT_DESCRIPTIONS, os.path.join(home, "swing-agent", "docs"))
+
+            for backend in ("macos", "windows"):
+                with self.subTest(backend=backend):
+                    ran = subprocess.run(
+                        [os.path.join(home, "bin", "ui"), "status"],
+                        cwd=root,
+                        env={**os.environ, "UI_SANDBOX_BACKEND": backend},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(0, ran.returncode)
+                    self.assertIn(f"the {backend} backend is not installed", ran.stderr)
+                    self.assertIn(os.path.join("lib", "backends", backend, "ui.py"), ran.stderr)
+
+                    session = Session(
+                        cwd=root,
+                        env={"UI_SANDBOX_BACKEND": backend},
+                        server=os.path.join(home, "bin", "ui-mcp"),
+                    )
+                    try:
+                        is_error, said = session.call("sandbox_list", {})
+                    finally:
+                        session.close()
+                    self.assertTrue(is_error, said)
+                    self.assertIn(f"the {backend} backend is not installed", said)
+                    self.assertIn(os.path.join("lib", "backends", backend, "ui.py"), said)
+
+
+if __name__ == "__main__":
+    unittest.main()

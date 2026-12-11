@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Usage: tools/scrub-check [<repo-root>]
+
+Searches every git-tracked file (path, symlink target without following, and
+decoded text contents in UTF-8, UTF-16, or UTF-32) for forbidden origin-project
+word prefixes, ignoring case across snake_case, kebab-case, and camelCase
+boundaries.
+
+Exits 0 when clean, 1 when any match is found, 2 on usage or git error.
+"""
+
+import codecs
+import os
+import re
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+# Built from fragments so this script itself is scanned with zero file exemptions.
+FORBIDDEN_PREFIXES = (
+    "no" + "va",
+    "op" + "c",
+    "mi" + "lo",
+)
+
+# Innocent words that start with a forbidden prefix, each with its reason.
+INNOCENT_WORDS = {
+    "opcode": "CPU/JVM instruction operation code, unrelated to the forbidden prefix.",
+    "opcodes": "Plural of opcode (CPU/JVM instruction operation codes).",
+}
+
+# Splits text into word tokens across punctuation, underscores, hyphens, digits,
+# and camelCase boundaries (e.g. fooBar -> foo, Bar; XMLParser -> XML, Parser;
+# foo_bar.conf -> foo, bar, conf).
+WORD = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[A-Z]?[a-z]+")
+
+# Binary file formats identified strictly by magic bytes (their paths are still scanned).
+BINARY_MAGIC = (
+    b"PK\x03\x04",          # ZIP / JAR
+    b"PK\x05\x06",          # Empty ZIP / JAR
+    b"\x89PNG\r\n\x1a\n",   # PNG
+    b"\xff\xd8\xff",        # JPEG
+    b"GIF87a",              # GIF
+    b"GIF89a",              # GIF
+    b"%PDF-",               # PDF
+    b"\x1f\x8b\x08",        # GZIP
+    b"\xfd7zXZ\x00",        # XZ
+    b"BZh",                 # BZIP2
+    b"\x28\xb5\x2f\xfd",    # ZSTD
+    b"\x7fELF",             # ELF
+    b"\xca\xfe\xba\xbe",    # Java class / Mach-O fat binary
+    b"\x00asm",             # WebAssembly
+)
+
+
+def tracked_files(root):
+    """Return every git-tracked path relative to root, stripping GIT_* env vars."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    ran = subprocess.run(
+        ["git", "-C", root, "ls-files", "-z"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    if ran.returncode != 0:
+        raise RuntimeError(ran.stderr.decode("utf-8", "replace").strip() or "git ls-files failed")
+    return [entry.decode("utf-8", "surrogateescape") for entry in ran.stdout.split(b"\0") if entry]
+
+
+def find_matches(text):
+    """Return every word token in text starting with a forbidden prefix (excluding innocent words)."""
+    matches = []
+    for match in WORD.finditer(text):
+        word = match.group(0)
+        lower = word.lower()
+        if lower in INNOCENT_WORDS:
+            continue
+        if any(lower.startswith(prefix) for prefix in FORBIDDEN_PREFIXES):
+            matches.append(word)
+    return matches
+
+
+def is_binary_magic(raw):
+    return any(raw.startswith(magic) for magic in BINARY_MAGIC)
+
+
+def decode_candidates(raw):
+    """Yield decoded text views of raw bytes so UTF-8, UTF-16, UTF-32, and files
+    containing NUL bytes are all scanned."""
+    if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        yield raw.decode("utf-32", "replace")
+        return
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        yield raw.decode("utf-16", "replace")
+        return
+    if raw.startswith(codecs.BOM_UTF8):
+        yield raw.decode("utf-8-sig", "replace")
+        return
+
+    # Always scan as UTF-8 (preserving NUL bytes as separators, never skipping the file).
+    yield raw.decode("utf-8", "replace")
+
+    # If NUL bytes are present, also scan BOM-less UTF-16 and UTF-32 views.
+    if b"\x00" in raw:
+        even16 = raw[: len(raw) & ~1]
+        if even16:
+            yield even16.decode("utf-16-le", "replace")
+            yield even16.decode("utf-16-be", "replace")
+        if b"\x00\x00" in raw:
+            even32 = raw[: len(raw) & ~3]
+            if even32:
+                yield even32.decode("utf-32-le", "replace")
+                yield even32.decode("utf-32-be", "replace")
+
+
+def scan_repository(root):
+    """Return a list of (path, line_number_or_None, snippet) findings."""
+    findings = []
+    for relpath in tracked_files(root):
+        if find_matches(relpath):
+            findings.append((relpath, None, f"tracked path matches: {relpath}"))
+
+        fullpath = os.path.join(root, relpath)
+
+        # Scan symlink targets as text without following the link.
+        if os.path.islink(fullpath):
+            target = os.readlink(fullpath)
+            if find_matches(target):
+                findings.append((relpath, None, f"symlink target matches: {target}"))
+            continue
+
+        if not os.path.isfile(fullpath):
+            continue
+
+        with open(fullpath, "rb") as handle:
+            raw = handle.read()
+
+        if is_binary_magic(raw):
+            continue
+
+        seen_lines = set()
+        for text in decode_candidates(raw):
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                if lineno not in seen_lines and find_matches(line):
+                    seen_lines.add(lineno)
+                    findings.append((relpath, lineno, line.strip()))
+
+    return findings
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    if len(args) > 1 or (args and args[0] in ("-h", "--help")):
+        print(__doc__.strip())
+        return 0 if args and args[0] in ("-h", "--help") else 2
+
+    root = os.path.realpath(args[0]) if args else ROOT
+    try:
+        findings = scan_repository(root)
+    except (OSError, RuntimeError) as exc:
+        print(f"scrub-check: {exc}", file=sys.stderr)
+        return 2
+
+    for path, lineno, snippet in findings:
+        location = f"{path}:{lineno}" if lineno is not None else path
+        print(f"{location}: {snippet}")
+
+    if findings:
+        print(f"scrub-check: found {len(findings)} match(es)", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

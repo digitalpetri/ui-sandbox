@@ -1,0 +1,309 @@
+#!/usr/bin/env bash
+# Usage: desktop-control health
+#        desktop-control screenshot [--region <x>,<y>,<width>,<height>] [--to <width>x<height>]
+#                                   [--pointer] [--out <file>]
+#        desktop-control windows
+#        desktop-control pointer
+#        desktop-control click <x> <y> [--button left|middle|right] [--count 1|2|3]
+#        desktop-control move <x> <y>
+#        desktop-control drag <x>,<y> <x>,<y>... [--button left|middle|right]
+#        desktop-control scroll <x> <y> [--dy <notches>] [--dx <notches>]
+#        desktop-control type [--window <id>] <text>... | --stdin
+#        desktop-control key [--window <id>] <key>...
+#        desktop-control call <tool> [<arguments, as JSON>]
+#
+# Calls the desktop's control server from inside the container, with the container's own
+# DESKTOP_CONTROL_TOKEN, and prints what it answers as one line of JSON. It exits non-zero,
+# with the server's code and message on stderr, when a call is refused.
+#
+#   health       the server, the display's size, the window manager and the keyboard layout.
+#   screenshot   a PNG of the display as it shows, popups and menus included: on standard
+#                output, or in a file, and then the picture's size is printed. --region takes
+#                a part of the display, --to scales the picture, and --pointer draws an arrow
+#                where the pointer is.
+#   windows      every window the window manager manages, bottom of the stack first.
+#   pointer      where the pointer is.
+#   click        moves the pointer to a point of the display and clicks there.
+#   drag         presses at the first point, moves through the others and releases at the last.
+#   scroll       turns the wheel at a point: --dy down, or up when negative; --dx right, or left.
+#   type         types a text into whatever has the keyboard. Several words are typed with a
+#                space between them. --stdin types what standard input holds, less the line
+#                end it closes with, and keeps the text out of every command line.
+#   key          presses keys one after another: a name such as Return, Escape, F5, Tab, Left,
+#                or keys held together, joined with +, such as ctrl+s or ctrl+shift+Tab.
+#   call         any tool of the server by its name, with its arguments as they go over the
+#                wire: windows, pointer, window_at, windows_in, move, click, drag, scroll,
+#                type, key, raise and place.
+#
+# With --window, type and key do nothing unless that window is the active one, and say which
+# is instead.
+set -euo pipefail
+
+source /usr/local/lib/desktop/common.sh
+
+help_if_asked "$@"
+
+usage="usage: desktop-control health | screenshot | windows | pointer | click | move | drag | scroll | type | key | call (see --help)"
+
+whole='^(0|[1-9][0-9]*)$'
+signed='^-?(0|[1-9][0-9]*)$'
+
+control_wanted \
+  || fail "the control server is off: the container needs DESKTOP_CONTROL=on and a DESKTOP_CONTROL_TOKEN"
+
+server="http://127.0.0.1:$control_port"
+
+answer="$(mktemp)"
+trap 'rm -f "$answer"' EXIT
+
+# Sends one request with the token and leaves the answer's body in a file. The arguments are
+# how long the server may take, in seconds, and then curl's own. The token reaches curl in a
+# file of headers, and is no argument.
+ask() {
+  local seconds="$1" status
+  shift
+
+  status="$(
+    curl --silent --max-time "$seconds" --output "$answer" --write-out '%{http_code}' \
+      --header @<(printf 'Authorization: Bearer %s\n' "$DESKTOP_CONTROL_TOKEN") "$@"
+  )" || fail "the control server did not answer within $seconds s"
+
+  [[ $status == 200 ]] || fail "$(refusal "$status")"
+}
+
+# Prints why the server refused a request: its code and its message, or the status alone when
+# the answer is not the server's.
+refusal() {
+  jq --raw-output '"\(.error.code): \(.error.message)"' "$answer" 2> /dev/null \
+    || echo "the control server answered with status $1"
+}
+
+# Calls a tool with arguments that are already JSON, and prints its result. The request
+# goes to curl on its standard input, so a typed text is in no command line of curl's.
+call() {
+  local tool="$1" arguments="$2" request
+  local seconds=15
+
+  # The server gives a text two minutes, and every other call five seconds.
+  [[ $tool != type ]] || seconds=130
+
+  # The arguments reach jq on its standard input: a text to type is in no command line.
+  # The variable in the filter is jq's own.
+  # shellcheck disable=SC2016
+  request="$(
+    jq --compact-output --slurp --arg tool "$tool" \
+      'if length == 1 then {$tool, arguments: .[0]} else error("not one value") end' <<< "$arguments" 2> /dev/null
+  )" || fail "the arguments of $tool are not JSON"
+
+  ask "$seconds" --header 'Content-Type: application/json' --data-binary @- "$server/call" <<< "$request"
+
+  jq --compact-output --monochrome-output '.result' "$answer"
+}
+
+# Ends the command unless every argument is a whole number.
+require_whole() {
+  local number
+
+  for number in "$@"; do
+    [[ $number =~ $whole ]] || fail "'$number' is not a whole number"
+  done
+}
+
+# Prints a picture's width and height, read from the head of its file.
+png_size() {
+  local bytes
+
+  read -r -a bytes < <(od --address-radix=n --format=u1 --skip-bytes=16 --read-bytes=8 "$1")
+
+  echo "$(((bytes[0] << 24) + (bytes[1] << 16) + (bytes[2] << 8) + bytes[3]))" \
+    "$(((bytes[4] << 24) + (bytes[5] << 16) + (bytes[6] << 8) + bytes[7]))"
+}
+
+screenshot() {
+  local query=() out="" url="$server/screenshot" width height
+
+  while (($# > 0)); do
+    case "$1" in
+      --region)
+        [[ ${2:-} =~ ^([0-9]+),([0-9]+),([0-9]+),([0-9]+)$ ]] || fail "--region takes <x>,<y>,<width>,<height>"
+        query+=("x=${BASH_REMATCH[1]}" "y=${BASH_REMATCH[2]}" "width=${BASH_REMATCH[3]}" "height=${BASH_REMATCH[4]}")
+        shift 2
+        ;;
+      --to)
+        [[ ${2:-} =~ ^([0-9]+)x([0-9]+)$ ]] || fail "--to takes <width>x<height>"
+        query+=("to_width=${BASH_REMATCH[1]}" "to_height=${BASH_REMATCH[2]}")
+        shift 2
+        ;;
+      --pointer)
+        query+=("pointer=1")
+        shift
+        ;;
+      --out)
+        out="${2:?--out takes a file}"
+        shift 2
+        ;;
+      *) fail "$usage" ;;
+    esac
+  done
+
+  [[ -n $out || ! -t 1 ]] || fail "the picture goes to standard output: send it to a file or a pipe, or name a file with --out"
+
+  if ((${#query[@]} > 0)); then
+    url+="?$(IFS='&' && echo "${query[*]}")"
+  fi
+
+  ask 15 "$url"
+
+  if [[ -z $out ]]; then
+    cat "$answer"
+    return
+  fi
+
+  # Written, not copied: the file then has the mode any new file has, and not the closed one
+  # of the answer's.
+  cat "$answer" > "$out" || fail "can't write $out"
+
+  read -r width height < <(png_size "$out")
+
+  print_json --argjson width "$width" --argjson height "$height" '{$width, $height}'
+}
+
+# The arguments of click, move, drag and scroll: numbers first, then options by name.
+point_arguments() {
+  local tool="$1"
+  shift
+
+  local numbers=() button="" count="" dy="" dx=""
+
+  while (($# > 0)); do
+    case "$1" in
+      --button) button="${2:?--button takes left, middle or right}" && shift 2 ;;
+      --count) count="${2:?--count takes 1, 2 or 3}" && shift 2 ;;
+      --dy) dy="${2:?--dy takes a number of notches}" && shift 2 ;;
+      --dx) dx="${2:?--dx takes a number of notches}" && shift 2 ;;
+      --*) fail "$usage" ;;
+      *) numbers+=("$1") && shift ;;
+    esac
+  done
+
+  if [[ $tool == drag ]]; then
+    ((${#numbers[@]} >= 2)) || fail "usage: desktop-control drag <x>,<y> <x>,<y>... [--button left|middle|right]"
+
+    local point
+
+    for point in "${numbers[@]}"; do
+      [[ $point =~ ^[0-9]+,[0-9]+$ ]] || fail "'$point' is not a point: <x>,<y>"
+    done
+
+    jq --null-input --compact-output --arg button "$button" \
+      '{path: $ARGS.positional | map(split(",") | map(tonumber))} + if $button == "" then {} else {$button} end' \
+      --args "${numbers[@]}"
+
+    return
+  fi
+
+  ((${#numbers[@]} == 2)) || fail "usage: desktop-control $tool <x> <y> (see --help)"
+
+  require_whole "${numbers[@]}" ${count:+"$count"}
+
+  [[ -z $dy || $dy =~ $signed ]] || fail "'$dy' is not a number of notches"
+  [[ -z $dx || $dx =~ $signed ]] || fail "'$dx' is not a number of notches"
+
+  # The variables in the filter are jq's own.
+  # shellcheck disable=SC2016
+  jq --null-input --compact-output \
+    --argjson x "${numbers[0]}" --argjson y "${numbers[1]}" \
+    --arg button "$button" --arg count "$count" --arg dy "$dy" --arg dx "$dx" '
+      {$x, $y}
+      + if $button == "" then {} else {$button} end
+      + if $count == "" then {} else {count: $count | tonumber} end
+      + if $dy == "" then {} else {dy: $dy | tonumber} end
+      + if $dx == "" then {} else {dx: $dx | tonumber} end'
+}
+
+# The arguments of type and key: what to press, and the window that must be the active one.
+key_arguments() {
+  local tool="$1"
+  shift
+
+  local window="" stdin=false words=()
+
+  while (($# > 0)); do
+    case "$1" in
+      --window) window="${2:?--window takes a window id}" && shift 2 ;;
+      --stdin) stdin=true && shift ;;
+      --) shift && words+=("$@") && break ;;
+      *) words+=("$1") && shift ;;
+    esac
+  done
+
+  if [[ $stdin == true ]]; then
+    [[ $tool == type && ${#words[@]} -eq 0 ]] || fail "--stdin stands in for the text of type, and for nothing else"
+
+    words=("$(cat)")
+  fi
+
+  ((${#words[@]} > 0)) || fail "usage: desktop-control $tool [--window <id>] <what to press>... (see --help)"
+
+  # The words reach jq on its standard input, and not as its arguments, where one that begins
+  # with - is an option of jq's: a text whole, its words a space apart, and keys a line each.
+  local word
+
+  # The variables in the filters are jq's own.
+  # shellcheck disable=SC2016
+  if [[ $tool == type ]]; then
+    printf '%s' "${words[*]}" | jq --raw-input --slurp --compact-output --arg window "$window" \
+      '{text: .} + if $window == "" then {} else {$window} end'
+    return
+  fi
+
+  for word in "${words[@]}"; do
+    [[ $word != *$'\n'* ]] || fail "a key's name holds no line end"
+  done
+
+  # shellcheck disable=SC2016
+  printf '%s\n' "${words[@]}" | jq --null-input --raw-input --compact-output --arg window "$window" \
+    '{keys: [inputs]} + if $window == "" then {} else {$window} end'
+}
+
+(($# > 0)) || fail "$usage"
+
+command="$1"
+shift
+
+case "$command" in
+  health)
+    (($# == 0)) || fail "usage: desktop-control health"
+
+    ask 15 "$server/health"
+    jq --compact-output --monochrome-output . "$answer"
+    ;;
+  screenshot)
+    screenshot "$@"
+    ;;
+  windows | pointer)
+    (($# == 0)) || fail "usage: desktop-control $command"
+
+    call "$command" '{}'
+    ;;
+  click | move | drag | scroll)
+    arguments="$(point_arguments "$command" "$@")"
+
+    call "$command" "$arguments"
+    ;;
+  type | key)
+    arguments="$(key_arguments "$command" "$@")"
+
+    call "$command" "$arguments"
+    ;;
+  call)
+    (($# == 1 || $# == 2)) || fail "usage: desktop-control call <tool> [<arguments, as JSON>]"
+
+    arguments="${2:-}"
+
+    call "$1" "${arguments:-"{}"}"
+    ;;
+  *)
+    fail "$usage"
+    ;;
+esac

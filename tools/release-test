@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Usage: tools/release-test <ui-sandbox-version.tar.gz>
+
+Exercise a locally built release in an empty Git project using the documented
+--no-mise install. Only the example application comes from this checkout.
+"""
+
+import base64
+import itertools
+import json
+import re
+import select
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def check(condition, reason):
+    if not condition:
+        # A failed open can include a password-bearing viewer URL in its log.
+        sys.exit("release-test: " + re.sub(r"#password=\S+", "#password=<redacted>", reason))
+
+
+def install(archive, project):
+    subprocess.run(["tar", "-xzf", archive, "-C", project.parent], check=True)
+    home, = project.parent.glob("ui-sandbox-*/bin")
+    project.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    (project / ".gitignore").write_text("build/ui/\n")
+    shutil.copy(ROOT / "sandbox/smoke/SmokeWindow.java", project)
+    subprocess.run(
+        [home / "ui", "init", "--no-mise", "--app", "smoke", "--java", "17", "--", "java", "SmokeWindow.java"],
+        cwd=project, check=True,
+    )
+
+    (project / "tools").mkdir()
+    for name in ("ui", "ui-mcp"):
+        wrapper = project / "tools" / name
+        caller = 'export UI_SANDBOX_CALLER_DIR="$(pwd -P)"\n' if name == "ui" else ""
+        wrapper.write_text(f'#!/bin/sh\n{caller}exec {shlex.quote(str(home / name))} "$@"\n')
+        wrapper.chmod(0o755)
+
+
+def exercise(project, server, version):
+    ids = itertools.count(1)
+
+    def request(method, **params):
+        message = {"jsonrpc": "2.0", "id": next(ids), "method": method, "params": params}
+        server.stdin.write(json.dumps(message) + "\n")
+        server.stdin.flush()
+        check(select.select([server.stdout], [], [], 70)[0], f"{method} timed out")
+        response = json.loads(server.stdout.readline())
+        check(response["id"] == message["id"], f"unexpected response to {method}")
+        check("result" in response, f"{method} failed: {response.get('error')}")
+        return response["result"]
+
+    def call(tool, **arguments):
+        result = request("tools/call", name=tool, arguments=arguments)
+        content = result["content"]
+        check(not result["isError"], f"{tool} failed: {content[0]['text']}")
+        return content
+
+    info = request(
+        "initialize", protocolVersion="2025-11-25", capabilities={},
+        clientInfo={"name": "release-test", "version": "1"},
+    )["serverInfo"]
+    check(info["version"] == version, f"CLI version {version}, MCP version {info['version']}")
+
+    # Missing schema files silently degrade the broker to generic tool definitions.
+    tools = {tool["name"]: tool for tool in request("tools/list")["tools"]}
+    check("query" in tools["locate"]["inputSchema"]["properties"], "missing Swing agent schemas")
+
+    try:
+        # A cold image build can outlive a call. Each open joins the same build.
+        for _ in range(25):
+            state = json.loads(call("sandbox_open")[0]["text"])["state"]
+            if state != "starting":
+                break
+        check(state == "up", f"sandbox state is {state}")
+        call("app_start", name="smoke")
+        call("locate", query={"name": "count"}, until="present")
+        window, = json.loads(call("observe")[0]["text"])["windows"]
+        button = next(child for child in window["children"] if child.get("name") == "count")
+        x, y, width, height = button["bounds"]
+
+        # A stale guard must suppress the first click. The second must reach Swing exactly once.
+        point = {"x": x + width // 2, "y": y + height // 2}
+        rectangle = {"x": x, "y": y, "width": width, "height": height}
+        stale = {**point, "if": {"rectangle": rectangle, "sha256": "0" * 64}}
+        refusal = subprocess.check_output(["tools/ui", "desktop", "call", "click", json.dumps(stale)], cwd=project)
+        check(json.loads(refusal)["done"] is False, "stale display guard accepted")
+        call("display_click", **point)
+        status = call("locate", query={"name": "status"}, until="text", text="Clicked 1")
+        check(json.loads(status[0]["text"])["matches"][0]["text"] == "Clicked 1", "unexpected click count")
+
+        picture = call("display_screenshot", name="smoke", caption="Smoke counter after one click")
+        png = base64.b64decode(next(part["data"] for part in picture if part["type"] == "image"), validate=True)
+        check(png.startswith(b"\x89PNG\r\n\x1a\n") and png.endswith(b"IEND\xae\x42\x60\x82"), "incomplete PNG")
+    finally:
+        closed = json.loads(call("sandbox_close")[0]["text"])
+    check(closed["state"] == "down" and closed["evidence"] == 1, "expected one retained picture after close")
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        return int(len(sys.argv) != 2)
+
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    with tempfile.TemporaryDirectory() as scratch:
+        project = Path(scratch).resolve() / "consumer"
+        install(Path(sys.argv[1]).resolve(), project)
+        version = subprocess.check_output(["tools/ui", "version"], cwd=project, text=True).strip()
+        check((project.parent / f"ui-sandbox-{version}" / "bin").is_dir(), "unexpected CLI version")
+        config = json.loads((project / ".mcp.json").read_text())["mcpServers"]["ui"]
+        command = [config["command"], *config["args"]]
+        try:
+            with subprocess.Popen(
+                command, cwd=project, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            ) as server:
+                exercise(project, server, version)
+        except BaseException:
+            # The broker may have exited before it could close its sandbox.
+            subprocess.run(["tools/ui", "down"], cwd=project, check=False)
+            raise
+        print(f"release-test: ui-sandbox {version} passed")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

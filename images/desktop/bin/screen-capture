@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Usage: screen-capture > picture.png
+# Writes one PNG of the whole display to its standard output: every window as it shows,
+# whichever is in front, at the display's own size. The pointer is not in the picture.
+#
+# It prints no JSON: its output is the picture. It exits non-zero with a message on stderr
+# if the display does not answer.
+set -euo pipefail
+
+source /usr/local/lib/desktop/common.sh
+
+help_if_asked "$@"
+
+(($# == 0)) || fail "usage: screen-capture > picture.png"
+
+[[ ! -t 1 ]] || fail "the picture goes to standard output: send it to a file or a pipe"
+
+# One frame, taken by the program that makes the videos, so a picture and a video frame of
+# the same moment hold the same pixels. It knows every depth the display can have, and with
+# no size given it takes the whole display.
+#
+# Killed, not asked to stop, after five seconds: ffmpeg waiting on a display server that is
+# stopped does not act on a request.
+timeout --foreground --signal=KILL 5 ffmpeg -nostdin -loglevel error -f x11grab -draw_mouse 0 -i "$DISPLAY" \
+  -frames:v 1 -c:v png -f image2pipe - \
+  || fail "the display $DISPLAY gave no picture"

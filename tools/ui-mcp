@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Runs this checkout's bin/ui-mcp: for work on ui-sandbox itself. A project's tools/ui-mcp runs a release through mise.
+set -euo pipefail
+unset CDPATH
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+
+# Without --worktree or pictures, serve this checkout's repository even when started outside git.
+keep_cwd=false
+if [[ ${1:-} == pictures ]]; then
+  keep_cwd=true
+else
+  for arg in "$@"; do
+    if [[ $arg == --worktree ]]; then
+      keep_cwd=true
+      break
+    fi
+  done
+fi
+
+if [[ $keep_cwd == false ]]; then
+  cd "$root"
+fi
+
+exec "$root/bin/ui-mcp" "$@"

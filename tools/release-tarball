@@ -1,0 +1,307 @@
+#!/usr/bin/env bash
+# Usage: tools/release-tarball [--publish] <version> <dir>
+#
+# Without --publish: exports HEAD cleanly, validates CHANGELOG.md from that commit,
+# builds the Swing agent JARs from the exported commit at <version>, validates bin/,
+# packs a deterministic release archive ui-sandbox-<version>.tar.gz and its release
+# notes into <dir>, and writes and prints the SHA-256 checksum.
+#
+# With --publish: verifies tag v<version> names HEAD and publishes the already-packed
+# archive and checksum in <dir> using the packaged release notes, without rebuilding.
+set -euo pipefail
+unset CDPATH
+umask 022
+
+die() {
+  echo "release-tarball: $*" >&2
+  exit 1
+}
+
+git_clean() {
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY \
+    -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR -u GIT_PREFIX \
+    git -C "$root" "$@"
+}
+
+extract_notes() {
+  local changelog_path="$1" ver="$2" notes_out="$3"
+  python3 -I - "$changelog_path" "$ver" "$notes_out" <<'PY'
+import re, sys
+
+changelog_path, version, notes_out = sys.argv[1], sys.argv[2], sys.argv[3]
+target = "Unreleased" if version == "0.0.0-ci" else version
+
+try:
+    with open(changelog_path, encoding="utf-8") as handle:
+        text = handle.read()
+except OSError as exc:
+    print(f"release-tarball: cannot read {changelog_path}: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+heading_re = re.compile(r"^## \[([^\]]+)\](?:\s+-\s+.*)?$", re.MULTILINE)
+matches = list(heading_re.finditer(text))
+
+section = None
+for idx, match in enumerate(matches):
+    if match.group(1) == target:
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        section = text[start:end].strip()
+        break
+
+if section is None:
+    print(f"release-tarball: CHANGELOG.md has no '## [{target}]' section", file=sys.stderr)
+    sys.exit(1)
+
+change_re = re.compile(r"^### What a project must change\s*$", re.MULTILINE)
+change_match = change_re.search(section)
+if change_match is None:
+    print(
+        f"release-tarball: CHANGELOG.md section '## [{target}]' is missing "
+        "'### What a project must change' ('None.' is allowed)",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+next_sub = re.search(r"^###\s+", section[change_match.end():], re.MULTILINE)
+change_body = (
+    section[change_match.end() : change_match.end() + next_sub.start()].strip()
+    if next_sub
+    else section[change_match.end():].strip()
+)
+if not change_body:
+    print(
+        f"release-tarball: '### What a project must change' under '## [{target}]' must not be empty ('None.' is allowed)",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+with open(notes_out, "w", encoding="utf-8") as handle:
+    handle.write(section + "\n")
+PY
+}
+
+checksum() {
+  if command -v sha256sum > /dev/null 2>&1; then
+    sha256sum "$1"
+  else
+    shasum -a 256 "$1"
+  fi
+}
+
+publish=false
+if [[ ${1:-} == --publish ]]; then
+  publish=true
+  shift
+fi
+
+(($# == 2)) || die "usage: tools/release-tarball [--publish] <version> <dir>"
+version="$1"
+out_dir="$2"
+
+version_pattern='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+[[ $version =~ $version_pattern ]] \
+  || die "invalid version '$version': expected SemVer such as 0.1.0 or 0.2.0-rc.1"
+
+if [[ $publish == true && $version == 0.0.0-ci ]]; then
+  die "refusing to publish CI test version 0.0.0-ci"
+fi
+
+root="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+cd "$root"
+
+command -v python3 > /dev/null 2>&1 || die "python3 is required"
+command -v git > /dev/null 2>&1 || die "git is required"
+command -v tar > /dev/null 2>&1 || die "tar is required"
+command -v gzip > /dev/null 2>&1 || die "gzip is required"
+
+head_sha="$(git_clean rev-parse --verify HEAD^{commit})" \
+  || die "cannot resolve HEAD commit"
+
+if [[ $publish == true ]]; then
+  [[ -d $out_dir ]] || die "output directory '$out_dir' does not exist: pack the release first"
+  out_dir="$(cd -P "$out_dir" && pwd -P)"
+  notes_file="$out_dir/ui-sandbox-${version}.notes.md"
+  tarball="$out_dir/ui-sandbox-${version}.tar.gz"
+
+  [[ -f $tarball && ! -L $tarball ]] \
+    || die "missing packaged tarball $tarball: run 'tools/release-tarball $version $out_dir' first"
+  [[ -f $notes_file && ! -L $notes_file ]] \
+    || die "missing release notes $notes_file: run 'tools/release-tarball $version $out_dir' first"
+
+  tag_sha="$(git_clean rev-parse --verify "refs/tags/v${version}^{commit}" 2> /dev/null || true)"
+  [[ -n $tag_sha ]] || die "local tag v${version} does not exist"
+  [[ $tag_sha == "$head_sha" ]] \
+    || die "tag v${version} points to $tag_sha, not HEAD ($head_sha)"
+
+  verify_dir="$(mktemp -d)"
+  trap 'rm -rf "$verify_dir"' EXIT
+  git_clean show "${head_sha}:CHANGELOG.md" > "$verify_dir/CHANGELOG.md"
+  extract_notes "$verify_dir/CHANGELOG.md" "$version" "$verify_dir/expected.notes.md"
+
+  python3 -I - "$tarball" "$notes_file" "$verify_dir/CHANGELOG.md" "$verify_dir/expected.notes.md" "$version" <<'PY'
+import sys, tarfile
+
+tarball, notes_path, head_changelog_path, expected_notes_path, version = sys.argv[1:6]
+prefix = f"ui-sandbox-{version}/"
+
+with open(head_changelog_path, "rb") as h:
+    head_changelog = h.read()
+with open(expected_notes_path, "rb") as h:
+    expected_notes = h.read()
+with open(notes_path, "rb") as h:
+    actual_notes = h.read()
+
+if actual_notes != expected_notes:
+    print(f"release-tarball: {notes_path} does not match CHANGELOG.md at HEAD", file=sys.stderr)
+    sys.exit(1)
+
+with tarfile.open(tarball, "r:gz") as tf:
+    try:
+        ver_member = tf.extractfile(prefix + "lib/ui-sandbox/VERSION")
+        cl_member = tf.extractfile(prefix + "CHANGELOG.md")
+    except KeyError as exc:
+        print(f"release-tarball: {tarball} is missing expected entry: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if ver_member is None or cl_member is None:
+        print(f"release-tarball: {tarball} has invalid VERSION or CHANGELOG.md entry", file=sys.stderr)
+        sys.exit(1)
+    tar_ver = ver_member.read().decode("utf-8", "replace").strip()
+    if tar_ver != version:
+        print(f"release-tarball: {tarball} contains VERSION '{tar_ver}', expected '{version}'", file=sys.stderr)
+        sys.exit(1)
+    if cl_member.read() != head_changelog:
+        print(f"release-tarball: {tarball}'s CHANGELOG.md does not match HEAD", file=sys.stderr)
+        sys.exit(1)
+PY
+
+  command -v gh > /dev/null 2>&1 || die "--publish requires gh"
+  sums="$tarball.sha256"
+  [[ -f $sums && ! -L $sums ]] || die "missing checksum: $sums"
+  (cd "$out_dir" && checksum "${tarball##*/}") | cmp -s - "$sums" \
+    || die "checksum does not match $tarball"
+  gh_args=(release create "v${version}" "$tarball" "$sums" --verify-tag --notes-file "$notes_file")
+  if [[ $version == *-* ]]; then
+    gh_args+=(--prerelease)
+  fi
+  gh "${gh_args[@]}"
+  exit 0
+fi
+
+mkdir -p "$out_dir"
+out_dir="$(cd -P "$out_dir" && pwd -P)"
+notes_file="$out_dir/ui-sandbox-${version}.notes.md"
+tarball="$out_dir/ui-sandbox-${version}.tar.gz"
+
+work_root="$(mktemp -d)"
+output_stage="$(mktemp -d "$out_dir/.pack-XXXXXXXX")"
+tmp_tarball="$output_stage/${tarball##*/}"
+tmp_notes="$output_stage/${notes_file##*/}"
+trap 'rm -rf "$work_root" "$output_stage"' EXIT
+
+# Export the exact HEAD commit so every build input, changelog section, and staged file
+# comes strictly from the commit being released — never from uncommitted working-tree edits.
+export_dir="$work_root/src"
+mkdir -p "$export_dir"
+git_clean archive --format=tar "$head_sha" | tar -x -C "$export_dir"
+
+# Validate CHANGELOG.md and extract the release section strictly from the exported commit.
+extract_notes "$export_dir/CHANGELOG.md" "$version" "$tmp_notes"
+
+# Build the Swing agent and plugin API JARs from the clean export at the requested version.
+unset "${!__MISE_@}"
+if command -v mise > /dev/null 2>&1; then
+  (
+    cd "$export_dir"
+    export MISE_TRUSTED_CONFIG_PATHS="${export_dir}${MISE_TRUSTED_CONFIG_PATHS:+:$MISE_TRUSTED_CONFIG_PATHS}"
+    mise exec -- ./gradlew --no-configuration-cache "-Pversion=$version" :swing-agent:agent:agentInstall >&2
+  )
+else
+  (
+    cd "$export_dir"
+    ./gradlew --no-configuration-cache "-Pversion=$version" :swing-agent:agent:agentInstall >&2
+  )
+fi
+
+agent_build_dir="$export_dir/swing-agent/agent/build/agent"
+built_agent_jar="$agent_build_dir/swing-agent-${version}.jar"
+built_plugin_api_jar="$agent_build_dir/swing-agent-plugin-api.jar"
+[[ -f $built_agent_jar ]] || die "expected built agent JAR at $built_agent_jar"
+[[ -f $built_plugin_api_jar ]] || die "expected built plugin API JAR at $built_plugin_api_jar"
+
+stage_root="$work_root/stage"
+prefix="ui-sandbox-${version}"
+stage="$stage_root/$prefix"
+mkdir -p "$stage"
+
+# Stage tracked release files strictly from the same HEAD commit.
+git_clean archive --format=tar "$head_sha" \
+  bin lib images LICENSE CHANGELOG.md \
+  swing-agent/docs/tool-schemas.json swing-agent/docs/tool-descriptions.json \
+  | tar -x -C "$stage"
+
+# The source README links to files outside the release. Link to the tagged docs instead.
+sed "s/@VERSION@/$version/g" "$export_dir/tools/release-readme.md.in" > "$stage/README.md"
+
+# Place the Swing agent JARs (renaming the agent JAR to swing-agent.jar) and tool schemas.
+mkdir -p "$stage/lib/swing-agent/agent"
+cp "$built_agent_jar" "$stage/lib/swing-agent/agent/swing-agent.jar"
+cp "$built_plugin_api_jar" "$stage/lib/swing-agent/agent/swing-agent-plugin-api.jar"
+mv "$stage/swing-agent/docs/tool-schemas.json" "$stage/lib/swing-agent/tool-schemas.json"
+mv "$stage/swing-agent/docs/tool-descriptions.json" "$stage/lib/swing-agent/tool-descriptions.json"
+rm -rf "$stage/swing-agent"
+
+# Stamp the release version (absent in repository checkouts).
+printf '%s\n' "$version" > "$stage/lib/ui-sandbox/VERSION"
+
+# Normalize permissions on newly added files and directories so umask never affects the hash.
+chmod 0755 "$stage" "$stage/lib/swing-agent" "$stage/lib/swing-agent/agent"
+chmod 0644 \
+  "$stage/lib/ui-sandbox/VERSION" \
+  "$stage/lib/swing-agent/agent/swing-agent.jar" \
+  "$stage/lib/swing-agent/agent/swing-agent-plugin-api.jar" \
+  "$stage/lib/swing-agent/tool-schemas.json" \
+  "$stage/lib/swing-agent/tool-descriptions.json"
+
+# mise adds every bin/ executable to PATH. Only expose the two host tools.
+python3 -I - "$stage/bin" <<'PY'
+import os, sys
+
+bin_dir = sys.argv[1]
+entries = sorted(os.listdir(bin_dir))
+if entries != ["ui", "ui-mcp"]:
+    print(f"release-tarball: bin/ must hold exactly ['ui', 'ui-mcp'], found {entries}", file=sys.stderr)
+    sys.exit(1)
+for name in entries:
+    path = os.path.join(bin_dir, name)
+    if not os.path.isfile(path) or os.path.islink(path) or not os.access(path, os.X_OK):
+        print(f"release-tarball: bin/{name} must be a regular executable file", file=sys.stderr)
+        sys.exit(1)
+PY
+
+commit_time="$(git_clean show -s --format=%ct "$head_sha")"
+
+# Pack deterministically: GNU tar sorted by name, fixed commit mtime, root/0 owner, and gzip -n.
+COPYFILE_DISABLE=1 tar \
+  --format=gnu \
+  --sort=name \
+  --mtime="@${commit_time}" \
+  --owner=0 \
+  --group=0 \
+  --numeric-owner \
+  -C "$stage_root" \
+  -cf - "$prefix" \
+  | gzip -n > "$tmp_tarball"
+
+(cd "$output_stage" && checksum "${tarball##*/}") > "$tmp_tarball.sha256"
+
+# Replace each entry itself, even if an old output is a symlink to a directory.
+python3 -I - "$output_stage" "$out_dir" <<'PYTHON'
+import os, sys
+
+stage, output = sys.argv[1:]
+for name in os.listdir(stage):
+    os.replace(os.path.join(stage, name), os.path.join(output, name))
+PYTHON
+
+checksum "$tarball"

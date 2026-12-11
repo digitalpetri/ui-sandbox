@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Usage: window list
+       window raise <window>
+       window place <window> <place>
+
+  <window>  --class <class> | --pid <pid> | --title <title> | <id>
+  <place>   maximized | centered [<width>x<height>] | left_half | right_half
+            | <x>,<y> | <x>,<y>,<width>,<height>
+
+Lists the windows the window manager manages, brings one of them to the front, or puts one in
+a place.
+
+  window list    prints every window, bottom of the stack first:
+                 [{"id", "title", "class", "pid", "x", "y", "width", "height",
+                   "active", "showing", "stack", "type", "state", "owner", "frame"}]
+  window raise   shows the window if it was minimised, raises it, gives it the focus,
+                 and prints it once it is the active window. A window with a modal
+                 dialog of its own is printed with "active" false and "blockedBy", the
+                 id of the dialog that has the keyboard instead.
+  window place   puts the window in a place and prints it once it is there and at rest.
+                 It does not raise the window or give it the focus.
+
+A place named by a word is where the window's frame goes, title bar and borders included,
+worked out from the display's size as it is:
+
+  maximized      the window manager's own maximised state: the whole display.
+  centered       in the middle of the display, 1600x900 unless a size is given.
+  left_half      the left half of the display, full height.
+  right_half     the right half. Two windows in the two halves share the display with no
+                 gap and no overlap.
+
+Any of them but maximized first makes a maximised window ordinary again. A window that does
+not take the place is a failure, and the message says where the window is instead: one
+that is not showing, one that may not be as small or as large as the place, a dialog of a
+fixed size. <x>,<y> puts the top left of the window's own area, without its frame, at a
+point, and with a width and a height gives that area that size; it prints the window
+wherever it ends up.
+
+Placed, the application is told where its window is, as a window manager tells it after a
+move: Java 17 keeps the place its window had before otherwise. Whether the application has
+read that by the time this returns can't be seen from the display.
+
+A class and a title are matched whole. `raise` and `place` fail unless exactly one window
+matches, and say how many did. Find a window by its class or its pid: a title belongs to the
+application and changes.
+
+An application's frame and its own dialogs are one match: where the windows that match all
+belong to one of them, as a dialog belongs to its owner, `raise` and `place` take that one.
+
+Each prints one line of JSON, and exits non-zero with a message on stderr otherwise.
+"""
+
+import json
+import os
+import re
+import sys
+import threading
+
+sys.path.insert(0, "/usr/local/lib/desktop")
+
+from display import DisplayError  # noqa: E402
+from windows import PLACE_SECONDS, PLACES, Windows  # noqa: E402
+
+USAGE = (
+    "usage: window list | window raise <window> | window place <window> <place>, where <window> is "
+    "--class <class> | --pid <pid> | --title <title> | <id>, and <place> is maximized | centered "
+    "[<width>x<height>] | left_half | right_half | <x>,<y>[,<width>,<height>]"
+)
+
+SIZE = re.compile(r"([1-9][0-9]{0,4})x([1-9][0-9]{0,4})")
+POINT = re.compile(r"(0|[1-9][0-9]{0,4}),(0|[1-9][0-9]{0,4})")
+RECTANGLE = re.compile(r"(0|[1-9][0-9]{0,4}),(0|[1-9][0-9]{0,4}),([1-9][0-9]{0,4}),([1-9][0-9]{0,4})")
+
+# The largest side a window is given, as the control server's place has it.
+MOST_SIDE = 16384
+
+# How long the helper waits for a display that does not answer. A place has a bound of its own,
+# PLACE_SECONDS, and is given longer, so that a window that did not come to rest is said as
+# that and not as a display that did not answer.
+ANSWER_SECONDS = 5
+PLACE_ANSWER_SECONDS = PLACE_SECONDS + 3
+
+
+def fail(message):
+    print(f"window: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def give_up(seconds):
+    print(f"window: the display did not answer within {seconds:g} s", file=sys.stderr, flush=True)
+    os._exit(1)
+
+
+def selector(arguments):
+    """Which window was asked for, and the arguments after it: the field to match, the value
+    it must have, and the rest."""
+    if len(arguments) >= 2 and arguments[0] in ("--class", "--title"):
+        return arguments[0][2:], arguments[1], arguments[2:]
+
+    if len(arguments) >= 2 and arguments[0] == "--pid":
+        return "pid", number(arguments[1], 10), arguments[2:]
+
+    # An id as `window list` prints it, or as a plain number.
+    if arguments and not arguments[0].startswith("-"):
+        return "id", f"0x{number(arguments[0], 0):08x}", arguments[1:]
+
+    fail(USAGE)
+
+
+def number(text, base):
+    try:
+        return int(text, base)
+    except ValueError:
+        fail(f"'{text}' is not a number")
+
+
+def place(windows, by, value, arguments):
+    """Puts the window in the place the arguments name."""
+    if len(arguments) == 1 and arguments[0] in PLACES:
+        return windows.put(by, value, arguments[0])
+
+    if len(arguments) == 2 and arguments[0] == "centered" and SIZE.fullmatch(arguments[1]):
+        size = tuple(int(side) for side in SIZE.fullmatch(arguments[1]).groups())
+
+        return windows.put(by, value, "centered", size)
+
+    if len(arguments) == 1 and (POINT.fullmatch(arguments[0]) or RECTANGLE.fullmatch(arguments[0])):
+        numbers = [int(number) for number in arguments[0].split(",")]
+        width, height = windows.display_size()
+
+        # What the control server refuses, the helper refuses too: a point off the display, and
+        # a side larger than the largest.
+        if not (numbers[0] < width and numbers[1] < height):
+            fail(f"the point {numbers[0]}, {numbers[1]} is outside the display, which is {width}x{height}")
+
+        if any(side > MOST_SIDE for side in numbers[2:]):
+            fail(f"a width and a height are from 1 to {MOST_SIDE}")
+
+        identifier = windows.the_one(by, value)["id"]
+
+        return windows.place(identifier, *numbers)
+
+    fail(USAGE)
+
+
+def main(arguments):
+    if arguments[:1] in (["--help"], ["-h"]):
+        print(__doc__.strip())
+        return
+
+    # A display server that is stopped, not gone, keeps a question waiting for ever, inside
+    # the library, where no signal handler of Python's would run. A second thread still does.
+    seconds = PLACE_ANSWER_SECONDS if arguments[:1] == ["place"] else ANSWER_SECONDS
+    watchdog = threading.Timer(seconds, give_up, (seconds,))
+    watchdog.daemon = True
+    watchdog.start()
+
+    try:
+        if arguments == ["list"]:
+            answer = Windows().list()
+        elif arguments[:1] == ["raise"]:
+            by, value, rest = selector(arguments[1:])
+
+            if rest:
+                fail(USAGE)
+
+            answer = Windows().raise_window(by, value)
+        elif arguments[:1] == ["place"]:
+            by, value, rest = selector(arguments[1:])
+            answer = place(Windows(), by, value, rest)
+        else:
+            fail(USAGE)
+    except DisplayError as error:
+        fail(error)
+
+    print(json.dumps(answer, separators=(",", ":"), ensure_ascii=False))
+
+
+main(sys.argv[1:])

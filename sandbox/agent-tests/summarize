@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Usage: sandbox/agent-tests/summarize <test results directory>
+
+Prints what a test run came to, from the JUnit XML that Gradle wrote: a line for each suite,
+which is a directory of TEST-*.xml files in the one named, and then every test that failed,
+with what it failed of. The seconds are the tests' own, without the time their JVM took to
+start.
+"""
+
+import sys
+import textwrap
+import xml.etree.ElementTree as ElementTree
+from pathlib import Path
+
+
+def main(directory):
+    failures = []
+
+    print(f"{'suite':<24}{'tests':>8}{'passed':>8}{'failed':>8}{'skipped':>9}{'seconds':>9}")
+
+    for suite in sorted(path for path in Path(directory).iterdir() if path.is_dir()):
+        tests = failed = skipped = 0
+        seconds = 0.0
+
+        for file in sorted(suite.glob("TEST-*.xml")):
+            results = ElementTree.parse(file).getroot()
+
+            tests += int(results.get("tests"))
+            failed += int(results.get("failures")) + int(results.get("errors"))
+            skipped += int(results.get("skipped"))
+            seconds += float(results.get("time"))
+
+            for case in results.iter("testcase"):
+                test = f"{case.get('classname').rpartition('.')[2]} > {case.get('name')}"
+
+                for failure in case.findall("failure") + case.findall("error"):
+                    said = failure.get("message") or failure.get("type") or "no message"
+
+                    failures.append((suite.name, test, said))
+
+        passed = tests - failed - skipped
+
+        print(f"{suite.name:<24}{tests:>8}{passed:>8}{failed:>8}{skipped:>9}{seconds:>9.1f}")
+
+    for suite, test, said in failures:
+        print()
+        print(f"FAILED in {suite}: {test}")
+        print(textwrap.indent(said, "  "))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit(__doc__.strip())
+
+    main(sys.argv[1])

@@ -1,0 +1,87 @@
+{
+  "name": "sample",
+  "image": "extras",
+  "apps": {
+    "sample": {
+      "description": "The Swing agent's sample application on Java 17, with its Process tab, and the sample plugin.",
+      "displayName": "Sample",
+      "build": "mise exec -- ./gradlew :swing-agent:agent:agentInstall :swing-agent:sample-app:jar :swing-agent:agent:samplePluginDirectory",
+      "command": [
+        "java",
+        "-Dsample.process.tab=on",
+        "-jar",
+        "swing-agent/sample-app/build/libs/sample-app.jar"
+      ],
+      "java": "17",
+      "plugins": "swing-agent/agent/build/plugins",
+      "env": {
+        "SAMPLE_ECHO_URL": "http://echo:8080/"
+      },
+      "freshDir": "SAMPLE_DATA_DIR",
+      "idleTool": "sample_idle",
+      "mcp": {
+        "portVariable": "SAMPLE_MCP_PORT",
+        "settings": {
+          "template": "sample/mcp/settings.json",
+          "file": "mcp.json"
+        }
+      }
+    },
+    "sample-25": {
+      "description": "The same application on Java 25, beside the one on 17.",
+      "build": "mise exec -- ./gradlew :swing-agent:agent:agentInstall :swing-agent:sample-app:jar :swing-agent:agent:samplePluginDirectory",
+      "command": [
+        "java",
+        "-jar",
+        "swing-agent/sample-app/build/libs/sample-app.jar"
+      ],
+      "java": "25",
+      "plugins": "swing-agent/agent/build/plugins"
+    },
+    "smoke": {
+      "description": "A one-file window, for trying the sandbox.",
+      "build": "mise exec -- ./gradlew :swing-agent:agent:agentInstall",
+      "command": [
+        "java",
+        "sandbox/smoke/SmokeWindow.java"
+      ],
+      "java": "17"
+    },
+    "xclock": {
+      "description": "A window that is not Java, driven by the display alone.",
+      "command": [
+        "xclock"
+      ],
+      "image": "extras"
+    }
+  },
+  "services": {
+    "echo": {
+      "description": "An HTTP echo server that keeps an id across down and up.",
+      "directory": "sample/services/echo",
+      "address": "http://echo:8080/",
+      "ready": {
+        "port": 8080
+      },
+      "keep": [
+        "/data/id"
+      ]
+    }
+  },
+  "images": {
+    "extras": {
+      "description": "Java 17, with Java 25 beside it and xclock: two Javas and a native window.",
+      "directory": "sample/image",
+      "on": "java-17",
+      "contexts": {
+        "notes": "sample/image-notes"
+      }
+    }
+  },
+  "commands": "sample/commands",
+  "notes": [
+    "The sample's main window is named mainWindow.",
+    "Bare `tools/ui up` defaults to `1920x1080`; pass `--size 1280x800` to match `sandbox_open`'s default.",
+    "Never run `tools/ui sweep --all` on a shared machine: it removes every sandbox on the host."
+  ]
+}

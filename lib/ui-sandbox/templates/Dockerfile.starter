@@ -1,0 +1,26 @@
+# Project sandbox image. Built by `tools/ui` on top of the base image named in ui-sandbox.json.
+# See ui-sandbox's docs/images.md for the Dockerfile contract.
+ARG BASE
+FROM ${BASE}
+
+USER root
+
+# Install additional packages from the desktop image's pinned Ubuntu archive snapshot
+# and refresh /etc/desktop/packages.lock so installed versions stay recorded.
+RUN <<'EOF'
+#!/bin/bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -o APT::Update::Error-Mode=any
+# apt-get install --yes --no-install-recommends <packages...>
+rm -rf /var/lib/apt/lists/*
+dpkg-query --show --showformat='${binary:Package}=${Version}\n' | LC_ALL=C sort \
+  > /etc/desktop/packages.lock
+EOF
+
+ARG IMAGE=unknown
+COPY --chmod=0644 <<EOF /etc/desktop/image
+${IMAGE}
+EOF
+
+USER desktop

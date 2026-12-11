@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Usage: desktop-ready
+# Exits 0 when the display answers and the window manager is running, and, if the control
+# server was asked for with its token, when that listens too. This is the image's health
+# check: it says the desktop is up, and nothing about any application.
+#
+# It answers within about four seconds whatever state the display is in.
+set -euo pipefail
+
+source /usr/local/lib/desktop/common.sh
+
+help_if_asked "$@"
+
+(($# == 0)) || fail "usage: desktop-ready"
+
+read -r width height depth < <(display_geometry) || fail "the display $DISPLAY does not answer"
+
+window_manager="$(timeout 2 wmctrl -m 2> /dev/null | sed -n 's/^Name: //p')" || true
+
+[[ -n $window_manager ]] || fail "no window manager is running on $DISPLAY"
+
+if control_wanted; then
+  listening "$control_port" || fail "the control server does not listen on port $control_port"
+fi
+
+print_json \
+  --arg display "$DISPLAY" \
+  --argjson width "$width" \
+  --argjson height "$height" \
+  --argjson depth "$depth" \
+  --arg windowManager "$window_manager" \
+  '{ready: true, $display, $width, $height, $depth, $windowManager}'

@@ -1,0 +1,535 @@
+#!/usr/bin/env bash
+# Usage: tools/sample-test [--skip-gradle] [--out <file.png>]
+#
+# End-to-end check of the root sample project in a real Docker sandbox. Runs identically on a
+# developer's machine and on GitHub Actions' Ubuntu runner:
+#   1. Refuses to run if this worktree already has a sandbox up (never tears down a
+#      developer's existing session).
+#   2. Validates ui-sandbox.json, builds the sample JAR, plugin, and Swing agent (unless
+#      --skip-gradle is passed), and builds the `extras` and `echo` Docker images.
+#   3. Starts the sandbox with the `echo` service, starts the `sample` recipe with --mcp and
+#      a delayed echo URL, and verifies the live :mcp endpoint through the host loopback relay.
+#   4. Calls `tools/ui idle` (sample_idle), observes the UI, turns the valve on the Process
+#      tab, clicks Fetch Echo against the delayed echo service, confirms busy state while in
+#      flight, verifies `sample_idle` waits until the fetch finishes, and asserts the echo id
+#      appears in the UI.
+#   5. Captures a fresh 1280x800 PNG into a host-owned directory (build/sample-test/ by
+#      default), verifies every PNG chunk, CRC, IDAT decompression, and IEND, and writes
+#      evidence metadata exclusively.
+#   6. Tears the sandbox down, starts it again with `echo`, verifies the kept id survived,
+#      and tears everything down cleanly.
+set -euo pipefail
+unset CDPATH
+
+root="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+cd "$root"
+
+skip_gradle=false
+shot_out=""
+
+while (($# > 0)); do
+  case "$1" in
+    --skip-gradle)
+      skip_gradle=true
+      shift
+      ;;
+    --out)
+      (($# >= 2)) || { echo "sample-test: --out takes a file path" >&2; exit 2; }
+      shot_out="$2"
+      shift 2
+      ;;
+    -h | --help)
+      sed -n -e '2,${ /^#/!q; s/^# \{0,1\}//p; }' "${BASH_SOURCE[0]}"
+      exit 0
+      ;;
+    *)
+      echo "sample-test: unknown option '$1' (usage: tools/sample-test [--skip-gradle] [--out <file.png>])" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z $shot_out ]]; then
+  shot_out="$root/build/sample-test/ci-sample.png"
+fi
+
+# Validate the capture destination on the host before starting anything: it must never lie
+# inside the container-writable mount (build/ui/) and neither the PNG nor its metadata file
+# may be a symlink.
+python3 -I - "$root" "$shot_out" <<'PY'
+import os, sys
+
+root = os.path.realpath(sys.argv[1])
+shot_path = os.path.abspath(sys.argv[2])
+writable_mount = os.path.realpath(os.path.join(root, "build", "ui"))
+
+meta_path = os.path.splitext(shot_path)[0] + ".json"
+for label, candidate in (("picture", shot_path), ("metadata", meta_path)):
+    if os.path.islink(candidate):
+        sys.exit(f"sample-test: refusing symlink at {label} destination: {candidate}")
+
+parent_real = os.path.realpath(os.path.dirname(shot_path))
+if parent_real == writable_mount or parent_real.startswith(writable_mount + os.sep):
+    sys.exit(
+        f"sample-test: refusing capture destination inside container-writable mount {writable_mount}: {shot_path}"
+    )
+PY
+
+started_at="$(python3 -I -c 'import time; print(int(time.time()))')"
+sandbox_up=false
+
+cleanup() {
+  local rc=$?
+  if [[ $sandbox_up == true ]]; then
+    if ((rc != 0)); then
+      echo "sample-test: failure diagnostics:" >&2
+      tools/ui status 2>&1 | sed -E 's/(#password=)[^[:space:]]+/\1<redacted>/g' >&2 || true
+      tools/ui logs sample --tail 40 >&2 || true
+      tools/ui service logs echo --tail 40 >&2 || true
+    fi
+    tools/ui down >&2 || true
+    sandbox_up=false
+  fi
+  exit "$rc"
+}
+
+trap cleanup EXIT
+
+step() {
+  printf '==> %s\n' "$*"
+}
+
+step "Check that no sandbox is already running for this worktree"
+preflight_rc=0
+preflight_out="$(tools/ui status 2>&1)" || preflight_rc=$?
+if ((preflight_rc == 0)); then
+  echo "sample-test: a sandbox is already running for this worktree; run 'tools/ui down' first" >&2
+  exit 1
+fi
+if ! printf '%s\n' "$preflight_out" | grep -Eq '^state:[[:space:]]+down$'; then
+  printf '%s\n' "$preflight_out" | sed -E 's/(#password=)[^[:space:]]+/\1<redacted>/g' >&2
+  echo "sample-test: could not confirm the worktree sandbox is down" >&2
+  exit 1
+fi
+
+step "Validate project config"
+tools/ui config check
+
+if [[ $skip_gradle == false ]]; then
+  step "Build Swing agent, sample application, and sample plugin"
+  if command -v mise > /dev/null 2>&1; then
+    mise exec -- ./gradlew \
+      :swing-agent:agent:agentInstall \
+      :swing-agent:sample-app:jar \
+      :swing-agent:agent:samplePluginDirectory
+  else
+    ./gradlew \
+      :swing-agent:agent:agentInstall \
+      :swing-agent:sample-app:jar \
+      :swing-agent:agent:samplePluginDirectory
+  fi
+fi
+
+step "Build sample images (extras and echo)"
+tools/ui build --image extras --service echo
+
+step "Start sandbox (extras + echo)"
+sandbox_up=true
+status_out="$(tools/ui up --size 1280x800 --image extras --service echo)"
+printf '%s\n' "$status_out" | sed -E 's/(#password=)[^[:space:]]+/\1<redacted>/g'
+
+step "Verify extra build context (notes) entered the extras image"
+tools/ui exec test -f /etc/sample/notes.txt
+
+step "Query echo service id via project command"
+echo_id_1="$(tools/ui echo-id)"
+if [[ -z $echo_id_1 ]]; then
+  echo "sample-test: tools/ui echo-id returned empty output" >&2
+  exit 1
+fi
+printf 'echo id (first run): %s\n' "$echo_id_1"
+
+step "Start sample recipe with --mcp and delayed echo URL"
+start_json="$(tools/ui app start sample --mcp --env "SAMPLE_ECHO_URL=http://echo:8080/?delay_ms=1500")"
+printf '%s\n' "$start_json"
+
+python3 -I - "$start_json" <<'PY'
+import json, sys
+
+data = json.loads(sys.argv[1])
+assert data.get("recipe") == "sample", f"expected recipe sample: {data}"
+assert data.get("idleTool") == "sample_idle", f"expected idleTool sample_idle: {data}"
+java_info = data.get("java") or {}
+assert str(java_info.get("version", "")).startswith("17"), f"expected Java 17: {data}"
+assert data.get("freshDir"), f"expected freshDir: {data}"
+agent = data.get("agent") or {}
+assert isinstance(agent.get("port"), int), f"expected Swing agent port: {data}"
+mcp = data.get("mcp") or {}
+assert mcp.get("url") and isinstance(mcp.get("port"), int), f"expected mcp url/port: {data}"
+PY
+
+step "Wait for mainWindow, sample_idle, and observe the UI"
+obs_json=""
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+  obs_json="$(tools/ui observe)"
+  if python3 -I - "$obs_json" <<'PY'
+import json, sys
+
+data = json.loads(sys.argv[1])
+windows = data.get("windows") or []
+sys.exit(0 if any(w.get("name") == "mainWindow" for w in windows) else 1)
+PY
+  then
+    break
+  fi
+  sleep 0.5
+done
+
+python3 -I - "$obs_json" <<'PY'
+import json, sys
+
+data = json.loads(sys.argv[1])
+windows = data.get("windows") or []
+names = [w.get("name") for w in windows]
+assert "mainWindow" in names, f"mainWindow missing from observe: {names}"
+
+def walk(nodes):
+    for node in nodes:
+        yield node
+        yield from walk(node.get("children") or [])
+
+runtimes = [n.get("text", "") for n in walk(windows) if n.get("name") == "runtime"]
+assert any(text.startswith("Java 17") for text in runtimes), f"expected Java 17 runtime label: {runtimes}"
+PY
+
+idle_json="$(tools/ui idle)"
+python3 -I - "$idle_json" <<'PY'
+import json, sys
+
+data = json.loads(sys.argv[1])
+assert data.get("idle") is True and data.get("inFlight") == 0, f"unexpected idle result: {data}"
+PY
+
+step "Verify live :mcp endpoint through the host loopback relay"
+mcp_json="$(tools/ui mcp --json)"
+printf '%s\n' "$mcp_json"
+
+python3 -I - "$mcp_json" <<'PY'
+import json, sys, time, urllib.error, urllib.request
+
+info = json.loads(sys.argv[1])
+url = info["url"]
+port = info["port"]
+settings = info.get("settings") or {}
+assert "sample" in settings, f"expected rendered settings path for sample: {info}"
+
+def post_mcp(method, params, tool_name=None):
+    payload_params = dict(params)
+    payload_params["_meta"] = {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": "sample-test", "version": "1.0"},
+    }
+    body = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": method, "params": payload_params}
+    ).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2026-07-28",
+        "Mcp-Method": method,
+    }
+    if tool_name:
+        headers["Mcp-Name"] = tool_name
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        assert 200 <= resp.status < 300, f"unexpected HTTP status {resp.status}"
+        return json.loads(resp.read().decode("utf-8"))
+
+deadline = time.monotonic() + 15.0
+discovered = None
+last_error = None
+while time.monotonic() < deadline:
+    try:
+        discovered = post_mcp("server/discover", {})
+        break
+    except (urllib.error.URLError, OSError) as exc:
+        last_error = exc
+        time.sleep(0.25)
+
+assert discovered is not None, f"MCP endpoint at {url} did not answer: {last_error}"
+server_info = discovered["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]
+assert server_info["name"] == "sample-app", f"unexpected serverInfo: {server_info}"
+
+called = post_mcp("tools/call", {"name": "sample_state", "arguments": {}}, tool_name="sample_state")
+result = called["result"]
+assert result.get("isError") is False, f"sample_state error: {result}"
+structured = result["structuredContent"]
+assert str(structured.get("java", "")).startswith("17"), f"unexpected java: {structured}"
+rendered = structured.get("mcpSettings") or {}
+assert rendered.get("enabled") is True and rendered.get("port") == port, (
+    f"rendered mcp.json mismatch (expected port {port}): {structured}"
+)
+print(f"MCP verified at {url}: java={structured['java']}, mcpSettings={rendered}")
+PY
+
+step "Act on Process tab (valve + sample_valve plugin tool)"
+tools/ui perform select query.name=tabs item=Process > /dev/null
+tools/ui perform click query.name=mimic > /dev/null
+valve_json="$(tools/ui call sample_valve)"
+python3 -I - "$valve_json" <<'PY'
+import json, sys
+
+data = json.loads(sys.argv[1])
+assert data.get("open") is True and data.get("turns") == 1, f"unexpected valve state: {data}"
+PY
+
+step "Reach delayed echo service from the sample UI and verify real sample_idle wait"
+tools/ui perform select query.name=tabs item=Items > /dev/null
+fetch_started_ms="$(python3 -I -c 'import time; print(int(time.time() * 1000))')"
+tools/ui perform click query.name=fetchEcho > /dev/null
+busy_json="$(tools/ui call sample_idle wait:=false)"
+post_idle_json="$(tools/ui idle)"
+fetch_finished_ms="$(python3 -I -c 'import time; print(int(time.time() * 1000))')"
+
+python3 -I - "$echo_id_1" "$busy_json" "$post_idle_json" "$fetch_started_ms" "$fetch_finished_ms" <<'PY'
+import json, sys
+
+expected_id = sys.argv[1]
+busy = json.loads(sys.argv[2])
+post_idle = json.loads(sys.argv[3])
+elapsed_ms = int(sys.argv[5]) - int(sys.argv[4])
+
+assert busy.get("idle") is False and (busy.get("inFlight") or 0) >= 1, (
+    f"expected busy state while delayed echo fetch is in flight: {busy}"
+)
+assert post_idle.get("idle") is True and post_idle.get("inFlight") == 0, (
+    f"expected idle=true and inFlight=0 after sample_idle wait: {post_idle}"
+)
+assert post_idle.get("status") == f"Echo: {expected_id}", (
+    f"expected post-idle status 'Echo: {expected_id}': {post_idle}"
+)
+assert elapsed_ms >= 1000, (
+    f"sample_idle returned after only {elapsed_ms} ms; delayed fetch did not hold wait open"
+)
+print(f"sample_idle waited {elapsed_ms} ms for delayed echo fetch (busy={busy}, post_idle={post_idle})")
+PY
+
+tools/ui settle > /dev/null
+
+status_read="$(tools/ui read query.name=status)"
+table_read="$(tools/ui read query.name=itemsTable)"
+python3 -I - "$echo_id_1" "$status_read" "$table_read" <<'PY'
+import json, sys
+
+expected_id = sys.argv[1]
+status = json.loads(sys.argv[2])
+table = json.loads(sys.argv[3])
+
+assert status.get("value") == f"Echo: {expected_id}", f"status mismatch: {status}"
+rows = table.get("rows") or []
+found = any(
+    isinstance(row, list) and len(row) >= 3 and row[0] == "Echo" and row[2] == expected_id
+    for row in rows
+)
+assert found, f"Echo row with id {expected_id} not found in itemsTable: {table}"
+print(f"UI displays echo id {expected_id} in itemsTable and status bar")
+PY
+
+step "Capture fresh screenshot into host-owned directory and verify full PNG"
+python3 -I - "$root" "$shot_out" <<'PY'
+import os, sys
+
+shot_path = os.path.abspath(sys.argv[2])
+meta_path = os.path.splitext(shot_path)[0] + ".json"
+os.makedirs(os.path.dirname(shot_path), exist_ok=True)
+for path in (shot_path, meta_path):
+    if os.path.islink(path):
+        sys.exit(f"sample-test: refusing symlink at {path}")
+    if os.path.exists(path):
+        os.unlink(path)
+PY
+
+tools/ui shot --out "$shot_out"
+
+python3 -I - "$shot_out" "$root" "$echo_id_1" <<'PY'
+import datetime, json, os, secrets, stat, struct, subprocess, sys, zlib
+
+MAX_PNG_BYTES = 16 * 1024 * 1024
+COLOR_CHANNELS = {
+    0: (1, {1, 2, 4, 8, 16}),
+    2: (3, {8, 16}),
+    3: (1, {1, 2, 4, 8}),
+    4: (2, {8, 16}),
+    6: (4, {8, 16}),
+}
+
+shot_path, root, echo_id = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3]
+if os.path.islink(shot_path):
+    raise AssertionError(f"refusing symlink at picture path: {shot_path}")
+
+read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(shot_path, read_flags)
+handle = None
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise AssertionError(f"picture path is not a regular file: {shot_path}")
+    handle = os.fdopen(fd, "rb")
+    with handle:
+        raw = handle.read(MAX_PNG_BYTES + 1)
+finally:
+    if handle is None:
+        os.close(fd)
+
+assert len(raw) <= MAX_PNG_BYTES, f"PNG exceeded {MAX_PNG_BYTES} bytes: {shot_path}"
+assert raw.startswith(b"\x89PNG\r\n\x1a\n"), f"invalid PNG signature: {shot_path}"
+
+offset = 8
+chunk_index = 0
+width = height = bit_depth = color_type = interlace = None
+idat_parts = []
+saw_iend = False
+
+while offset < len(raw):
+    assert offset + 12 <= len(raw), f"truncated PNG chunk header at offset {offset}: {shot_path}"
+    length = struct.unpack(">I", raw[offset : offset + 4])[0]
+    chunk_type = raw[offset + 4 : offset + 8]
+    data_start = offset + 8
+    data_end = data_start + length
+    crc_end = data_end + 4
+    assert crc_end <= len(raw), f"truncated PNG chunk {chunk_type!r} at offset {offset}: {shot_path}"
+
+    data = raw[data_start:data_end]
+    expected_crc = struct.unpack(">I", raw[data_end:crc_end])[0]
+    actual_crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    assert actual_crc == expected_crc, (
+        f"CRC mismatch in PNG chunk {chunk_type!r}: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+    )
+
+    if chunk_index == 0:
+        assert chunk_type == b"IHDR" and length == 13, (
+            f"first PNG chunk must be 13-byte IHDR, got {chunk_type!r} ({length} bytes)"
+        )
+        width, height, bit_depth, color_type, compression, filter_method, interlace = struct.unpack(
+            ">IIBBBBB", data
+        )
+        assert (width, height) == (1280, 800), f"expected 1280x800 PNG, got {width}x{height}"
+        assert color_type in COLOR_CHANNELS, f"unsupported PNG color type {color_type}"
+        channels, valid_depths = COLOR_CHANNELS[color_type]
+        assert bit_depth in valid_depths, f"invalid PNG bit depth {bit_depth} for color type {color_type}"
+        assert compression == 0 and filter_method == 0 and interlace in (0, 1), (
+            f"invalid PNG header methods: compression={compression}, filter={filter_method}, interlace={interlace}"
+        )
+    elif chunk_type == b"IDAT":
+        idat_parts.append(data)
+    elif chunk_type == b"IEND":
+        assert length == 0, f"IEND chunk must be empty, got {length} bytes"
+        assert crc_end == len(raw), f"trailing data after PNG IEND ({len(raw) - crc_end} bytes)"
+        saw_iend = True
+
+    offset = crc_end
+    chunk_index += 1
+
+assert width is not None and saw_iend, f"incomplete PNG (missing IHDR or IEND): {shot_path}"
+assert idat_parts, f"PNG contains no IDAT image data: {shot_path}"
+
+channels = COLOR_CHANNELS[color_type][0]
+if interlace == 0:
+    expected_scanline_bytes = height * (1 + (width * channels * bit_depth + 7) // 8)
+    max_decoded = expected_scanline_bytes + 1
+else:
+    expected_scanline_bytes = None
+    max_decoded = 32 * 1024 * 1024
+
+decompressor = zlib.decompressobj()
+decoded = decompressor.decompress(b"".join(idat_parts), max_decoded)
+tail = decompressor.flush()
+assert not tail and decompressor.eof, f"PNG IDAT zlib stream did not decode completely: {shot_path}"
+assert not decompressor.unused_data, f"unexpected trailing bytes in PNG IDAT stream: {shot_path}"
+if expected_scanline_bytes is not None:
+    assert len(decoded) == expected_scanline_bytes, (
+        f"decoded PNG payload size mismatch: expected {expected_scanline_bytes}, got {len(decoded)}"
+    )
+
+env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+def git_out(*args):
+    ran = subprocess.run(
+        ["git", "-C", root, *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    return ran.stdout.strip() if ran.returncode == 0 else None
+
+commit = git_out("rev-parse", "HEAD")
+changes = git_out("status", "--porcelain")
+
+name = os.path.splitext(os.path.basename(shot_path))[0]
+meta = {
+    "name": name,
+    "caption": f"CI sample-test capture: sample app on Java 17 showing echo service id {echo_id}",
+    "file": os.path.realpath(shot_path),
+    "takenAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "tool": "tools/sample-test",
+    "width": width,
+    "height": height,
+    "worktree": root,
+    "commit": commit,
+    "uncommitted": None if changes is None else bool(changes),
+}
+
+meta_path = os.path.splitext(shot_path)[0] + ".json"
+if os.path.islink(meta_path):
+    raise AssertionError(f"refusing symlink at metadata path: {meta_path}")
+
+meta_dir = os.path.dirname(meta_path)
+tmp_path = os.path.join(meta_dir, f".{name}-{secrets.token_hex(8)}.json.tmp")
+create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+meta_fd = os.open(tmp_path, create_flags, 0o644)
+meta_handle = None
+try:
+    meta_handle = os.fdopen(meta_fd, "w", encoding="utf-8")
+    with meta_handle:
+        json.dump(meta, meta_handle, indent=2, ensure_ascii=False)
+        meta_handle.write("\n")
+    if os.path.islink(meta_path):
+        raise AssertionError(f"refusing symlink at metadata path: {meta_path}")
+    os.replace(tmp_path, meta_path)
+except BaseException:
+    if meta_handle is None:
+        os.close(meta_fd)
+    try:
+        os.unlink(tmp_path)
+    except OSError:
+        pass
+    raise
+
+print(f"screenshot verified: {shot_path} ({width}x{height}, {len(raw)} bytes, {chunk_index} chunks)")
+PY
+
+step "Verify echo service keeps its id across down and up"
+tools/ui down
+sandbox_up=false
+
+sandbox_up=true
+tools/ui up --size 1280x800 --image extras --service echo > /dev/null
+echo_id_2="$(tools/ui echo-id)"
+if [[ $echo_id_2 != "$echo_id_1" ]]; then
+  echo "sample-test: echo id changed across restart: '$echo_id_1' -> '$echo_id_2'" >&2
+  exit 1
+fi
+printf 'echo id (second run, preserved): %s\n' "$echo_id_2"
+
+step "Tear down sandbox"
+tools/ui down
+sandbox_up=false
+
+elapsed="$(python3 -I - "$started_at" <<'PY'
+import sys, time
+print(int(time.time()) - int(sys.argv[1]))
+PY
+)"
+printf 'sample-test passed in %ss (picture: %s)\n' "$elapsed" "$shot_out"

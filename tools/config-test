@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+"""Usage: tools/config-test
+
+Tests lib/ui-sandbox/config.py directly without Docker.
+"""
+
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+CONFIG_PY = os.path.join(ROOT, "lib", "ui-sandbox", "config.py")
+
+
+def load_config_module():
+    spec = importlib.util.spec_from_file_location("ui_sandbox_config", CONFIG_PY)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+CONFIG = load_config_module()
+
+
+def write_config(directory, data):
+    path = os.path.join(directory, "ui-sandbox.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2)
+    return path
+
+
+def parse_fields(stdout_bytes):
+    parts = stdout_bytes.split(b"\x00")
+    if parts and parts[-1] == b"":
+        parts = parts[:-1]
+    assert len(parts) % 2 == 0, f"odd number of NUL records: {len(parts)}"
+    return [
+        (parts[idx].decode("utf-8"), parts[idx + 1].decode("utf-8"))
+        for idx in range(0, len(parts), 2)
+    ]
+
+
+class ProjectPathContainmentTest(unittest.TestCase):
+    def test_path_leaving_project_is_refused_in_every_project_path_key_via_dotdot_and_symlinks(self):
+        # Every config key that names a project-relative file or directory eventually feeds a
+        # mount, a template read, a Docker build context, or an agent argument. A path that
+        # escapes the project root via '..', a symlink, a dangling symlink, or 'link/../inside'
+        # must be refused in every single one of those keys, while unbuilt paths inside the
+        # project remain valid.
+        with tempfile.TemporaryDirectory() as scratch:
+            project = os.path.realpath(os.path.join(scratch, "project"))
+            outside = os.path.realpath(os.path.join(scratch, "outside"))
+            os.makedirs(project)
+            os.makedirs(outside)
+
+            os.symlink(outside, os.path.join(project, "out-link"))
+            os.symlink(os.path.join(scratch, "missing-outside"), os.path.join(project, "dangling-link"))
+
+            def config_with_path(key_name, value):
+                cfg = {
+                    "name": "demo",
+                    "apps": {
+                        "app": {
+                            "command": ["java", "-jar", "app.jar"],
+                            "freshDir": "APP_DATA_DIR",
+                        }
+                    },
+                    "services": {
+                        "svc": {
+                            "directory": "services/svc",
+                        }
+                    },
+                    "images": {
+                        "custom": {
+                            "directory": "docker/custom",
+                        }
+                    },
+                }
+                if key_name == "commands":
+                    cfg["commands"] = value
+                elif key_name == "apps.app.plugins":
+                    cfg["apps"]["app"]["plugins"] = value
+                elif key_name == "apps.app.java.home":
+                    cfg["apps"]["app"]["java"] = {"home": value}
+                elif key_name == "apps.app.mcp.settings.template":
+                    cfg["apps"]["app"]["mcp"] = {"settings": {"template": value, "file": "mcp.json"}}
+                elif key_name == "apps.app.stage":
+                    cfg["apps"]["app"]["stage"] = [value]
+                elif key_name == "apps.app.backends.macos.stage":
+                    cfg["apps"]["app"]["backends"] = {"macos": {"stage": [value]}}
+                elif key_name == "apps.app.backends.macos.java.home":
+                    cfg["apps"]["app"]["backends"] = {"macos": {"java": {"home": value}}}
+                elif key_name == "services.svc.directory":
+                    cfg["services"]["svc"]["directory"] = value
+                elif key_name == "services.svc.mounts.source":
+                    cfg["services"]["svc"]["mounts"] = [{"source": value, "target": "/etc/svc.conf"}]
+                elif key_name == "services.svc.backends.windows.stage":
+                    cfg["services"]["svc"]["backends"] = {"windows": {"stage": [value]}}
+                elif key_name == "images.custom.directory":
+                    cfg["images"]["custom"]["directory"] = value
+                elif key_name == "images.custom.dockerfile":
+                    cfg["images"]["custom"]["dockerfile"] = value
+                else:
+                    raise AssertionError(key_name)
+                return cfg
+
+            keys = (
+                "commands",
+                "apps.app.plugins",
+                "apps.app.java.home",
+                "apps.app.mcp.settings.template",
+                "apps.app.stage",
+                "apps.app.backends.macos.stage",
+                "apps.app.backends.macos.java.home",
+                "services.svc.directory",
+                "services.svc.mounts.source",
+                "services.svc.backends.windows.stage",
+                "images.custom.directory",
+                "images.custom.dockerfile",
+            )
+            escapes = (
+                "../outside",
+                "a/../../outside",
+                "out-link/sub",
+                "dangling-link/sub",
+                "out-link/../inside",
+            )
+
+            for key_name in keys:
+                # Non-existent build output path inside the project must pass (files checked at use).
+                write_config(project, config_with_path(key_name, "build/not-built-yet/item"))
+                loaded = CONFIG.load(project)
+                self.assertEqual("demo", loaded["name"])
+
+                for bad_path in escapes:
+                    with self.subTest(key=key_name, bad_path=bad_path):
+                        write_config(project, config_with_path(key_name, bad_path))
+                        with self.assertRaises(CONFIG.ConfigError) as ctx:
+                            CONFIG.load(project)
+                        self.assertTrue(
+                            any("leaves the project" in p for p in ctx.exception.problems),
+                            ctx.exception.problems,
+                        )
+
+            # Absolute paths inside the image are still allowed for apps.*.java.home.
+            write_config(project, config_with_path("apps.app.java.home", "/opt/vendor/jre"))
+            self.assertEqual({"home": "/opt/vendor/jre"}, CONFIG.load(project)["apps"]["app"]["java"])
+
+
+class GraphAndSchemaInvariantTest(unittest.TestCase):
+    def test_project_commands_cannot_shadow_any_cli_builtin(self):
+        # Bash dispatches without loading Python. Config validation and discovery
+        # must reserve exactly the same names as the shell's case arm.
+        with open(os.path.join(ROOT, "bin", "ui"), encoding="utf-8") as handle:
+            dispatch = handle.read().split("is_builtin_command() {", 1)[1]
+        patterns = dispatch.split('case "$1" in', 1)[1].split(")", 1)[0]
+        self.assertCountEqual(CONFIG.BUILTIN_COMMANDS, re.findall(r"[a-z][a-z0-9-]*", patterns))
+
+    def test_image_cycles_and_nested_service_groups_are_refused(self):
+        # Image builds follow the `on` chain bottom-up and service starts expand groups; a cycle
+        # in `images.*.on` or a service group referencing another group would loop or silently
+        # mis-order builds unless caught at config load time.
+        with tempfile.TemporaryDirectory() as scratch:
+            write_config(
+                scratch,
+                {
+                    "name": "demo",
+                    "images": {
+                        "first": {"directory": "img/first", "on": "second"},
+                        "second": {"directory": "img/second", "on": "first"},
+                        "selfie": {"directory": "img/selfie", "on": "selfie"},
+                    },
+                    "services": {
+                        "leaf": {"directory": "svc/leaf"},
+                        "inner": {"services": ["leaf"]},
+                        "outer": {"services": ["inner"]},
+                    },
+                },
+            )
+            with self.assertRaises(CONFIG.ConfigError) as ctx:
+                CONFIG.load(scratch)
+
+            joined = "\n".join(ctx.exception.problems)
+            self.assertIn("is built on itself: first, second, first", joined)
+            self.assertIn("is built on itself: selfie, selfie", joined)
+            self.assertIn('"inner" is a service group: a group\'s members may not be groups', joined)
+
+    def test_all_problems_are_collected_with_suggestions_and_schema_guards(self):
+        # Validation must report every problem in one pass, suggest close matches for typos,
+        # reserve sandbox variables (including JAVA_HOME) and image build arguments (BASE, IMAGE),
+        # require freshDir for mcp.settings, and require digest-pinned service images.
+        with tempfile.TemporaryDirectory() as scratch:
+            write_config(
+                scratch,
+                {
+                    "name": "demo",
+                    "image": "missing-img",
+                    "apps": {
+                        "app": {
+                            "command": "not-a-list",
+                            "fresh_dir": "APP_DIR",
+                            "java": "25.0.3",
+                            "env": {"JAVA_HOME": "/opt/java/25"},
+                            "mcp": {"settings": {"template": "mcp/s.json", "file": "a/b.json"}},
+                        }
+                    },
+                    "services": {
+                        "cache": {
+                            "image": "redis:7",
+                            "buildArgs": {"FOO": "bar"},
+                            "keep": ["/app/data/bad\nname"],
+                        },
+                        "both": {
+                            "directory": "svc/both",
+                            "image": "busybox@sha256:" + "a" * 64,
+                        },
+                    },
+                    "images": {
+                        "custom": {
+                            "directory": "img/custom",
+                            "buildArgs": {"BASE": "other", "IMAGE": "x"},
+                        }
+                    },
+                },
+            )
+            with self.assertRaises(CONFIG.ConfigError) as ctx:
+                CONFIG.load(scratch)
+
+            joined = "\n".join(ctx.exception.problems)
+            self.assertIn('no key "fresh_dir": did you mean "freshDir"?', joined)
+            self.assertIn("a list of strings, not a string", joined)
+            self.assertIn('"25.0.3" is not a Java feature version', joined)
+            self.assertIn('JAVA_HOME is the sandbox\'s own: name the Java in "java"', joined)
+            self.assertIn("needs freshDir, the directory the file is written to", joined)
+            self.assertIn("must be a single file name", joined)
+            self.assertIn("pin it by digest: <ref>@sha256:<64 hex digits>", joined)
+            self.assertIn("only for a service built from a directory", joined)
+            self.assertIn("services.cache.keep[0]: must not contain a line break", joined)
+            self.assertIn("give one of directory, image and services, not directory and image", joined)
+            self.assertIn("BASE is ui's own build argument", joined)
+            self.assertIn("IMAGE is ui's own build argument", joined)
+            self.assertIn('no image "missing-img"', joined)
+
+    def test_fields_resolves_settings_drops_absent_values_and_expands_tilde(self):
+        # bin/ui reads NUL-delimited fields from config.py: unset fromEnv settings without a
+        # default must be omitted rather than passed empty, ~/ must expand on host JDKs and
+        # image contexts, and app/service/image order must be preserved.
+        with tempfile.TemporaryDirectory() as scratch:
+            project = os.path.realpath(scratch)
+            write_config(
+                project,
+                {
+                    "name": "demo",
+                    "apps": {
+                        "second": {
+                            "command": ["java", "-jar", "b.jar"],
+                            "java": {"host": {"fromEnv": "TEST_HOST_JDK", "default": "~/jdks/21"}},
+                            "env": {
+                                "PRESENT": {"fromEnv": "TEST_PRESENT"},
+                                "DEFAULTED": {"fromEnv": "TEST_EMPTY", "default": "fallback"},
+                                "OMITTED": {"fromEnv": "TEST_UNSET"},
+                                "MULTILINE": "line1\nline2",
+                            },
+                        },
+                        "first": {
+                            "command": ["xclock"],
+                        },
+                    },
+                    "images": {
+                        "custom": {
+                            "directory": "docker/custom",
+                            "contexts": {
+                                "ext": {"fromEnv": "TEST_CTX", "default": "~/installers"},
+                                "local": "assets/notes",
+                            },
+                        }
+                    },
+                },
+            )
+
+            env = {
+                **os.environ,
+                "HOME": "/home/tester",
+                "TEST_PRESENT": "from-env",
+                "TEST_EMPTY": "",
+            }
+            env.pop("TEST_UNSET", None)
+            env.pop("TEST_HOST_JDK", None)
+            env.pop("TEST_CTX", None)
+
+            ran = subprocess.run(
+                [sys.executable, CONFIG_PY, "fields", project],
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(0, ran.returncode, ran.stderr.decode("utf-8", "replace"))
+            pairs = parse_fields(ran.stdout)
+
+            apps = [v for k, v in pairs if k == "apps"]
+            self.assertEqual(["second", "first"], apps)
+            self.assertIn(("apps.second.agent", "true"), pairs)
+            self.assertIn(("apps.first.agent", "false"), pairs)
+            self.assertIn(("apps.second.java.host", "/home/tester/jdks/21"), pairs)
+            self.assertIn(("apps.second.env", "PRESENT=from-env"), pairs)
+            self.assertIn(("apps.second.env", "DEFAULTED=fallback"), pairs)
+            self.assertIn(("apps.second.env", "MULTILINE=line1\nline2"), pairs)
+            self.assertFalse(any(k == "apps.second.env" and v.startswith("OMITTED=") for k, v in pairs))
+            self.assertIn(("images.custom.contexts.ext.path", "/home/tester/installers"), pairs)
+            self.assertIn(("images.custom.contexts.local.path", os.path.join(project, "assets", "notes")), pairs)
+
+
+class McpSettingsRenderTest(unittest.TestCase):
+    def test_render_mcp_settings_replaces_port_and_refuses_unknown_placeholders_or_symlinks(self):
+        # Application MCP settings templates substitute only {{port}}; any other {{...}}
+        # placeholder is a template mistake and must fail loudly, and a symlink destination must
+        # never be written through.
+        with tempfile.TemporaryDirectory() as scratch:
+            project = os.path.realpath(os.path.join(scratch, "project"))
+            outside = os.path.realpath(os.path.join(scratch, "outside"))
+            os.makedirs(os.path.join(project, "mcp"))
+            os.makedirs(outside)
+
+            good = os.path.join(project, "mcp", "good.json")
+            with open(good, "w", encoding="utf-8") as handle:
+                handle.write('{"on": true, "port": {{port}}, "url": "http://127.0.0.1:{{port}}/mcp"}\n')
+
+            dest = os.path.join(project, "build", "ui", "sb", "mcp", "app", "agent.json")
+            CONFIG.render_mcp_settings(project, "mcp/good.json", 41234, dest)
+            with open(dest, encoding="utf-8") as handle:
+                self.assertEqual(
+                    '{"on": true, "port": 41234, "url": "http://127.0.0.1:41234/mcp"}\n',
+                    handle.read(),
+                )
+
+            bad = os.path.join(project, "mcp", "bad.json")
+            with open(bad, "w", encoding="utf-8") as handle:
+                handle.write('{"port": {{port}}, "host": "{{host}}"}\n')
+            with self.assertRaises(CONFIG.ConfigError) as ctx:
+                CONFIG.render_mcp_settings(project, "mcp/bad.json", 41234, dest)
+            self.assertIn("unknown placeholder '{{host}}'", "\n".join(ctx.exception.problems))
+
+            link_dest = os.path.join(project, "build", "ui", "sb", "mcp", "app", "link.json")
+            os.symlink(os.path.join(outside, "pwned.json"), link_dest)
+            with self.assertRaises(CONFIG.ConfigError):
+                CONFIG.render_mcp_settings(project, "mcp/good.json", 41234, link_dest)
+            self.assertFalse(os.path.exists(os.path.join(outside, "pwned.json")))
+
+
+class DockerfileContractTest(unittest.TestCase):
+    def test_dockerfile_whose_last_stage_is_not_from_base_is_refused(self):
+        # A project image whose final stage does not start with `FROM ${BASE}` (with global
+        # `ARG BASE`) would start without the desktop session, leaving `ui up` waiting out the
+        # health check. Both `config check` and `check_dockerfile` must refuse it while
+        # accepting multi-stage Dockerfiles whose final stage is `FROM ${BASE}`.
+        with tempfile.TemporaryDirectory() as scratch:
+            project = os.path.realpath(scratch)
+            img_dir = os.path.join(project, "docker", "app")
+            os.makedirs(img_dir)
+            write_config(
+                project,
+                {
+                    "name": "demo",
+                    "images": {
+                        "custom": {"directory": "docker/app", "on": "java-25"},
+                    },
+                },
+            )
+
+            # 1. Valid multi-stage Dockerfile ending in FROM ${BASE}.
+            with open(os.path.join(img_dir, "Dockerfile"), "w", encoding="utf-8") as handle:
+                handle.write(
+                    "ARG BASE\n"
+                    "FROM eclipse-temurin:25 AS jdk\n"
+                    "FROM ${BASE}\n"
+                    "USER desktop\n"
+                )
+            cfg, _ = CONFIG.check_all(project)
+            self.assertEqual("demo", cfg["name"])
+
+            # 2. Last stage begins FROM another image instead of FROM ${BASE}.
+            with open(os.path.join(img_dir, "Dockerfile"), "w", encoding="utf-8") as handle:
+                handle.write(
+                    "ARG BASE\n"
+                    "FROM ${BASE} AS first\n"
+                    "FROM eclipse-temurin:25\n"
+                )
+            with self.assertRaises(CONFIG.ConfigError) as ctx:
+                CONFIG.check_all(project)
+            joined = "\n".join(ctx.exception.problems)
+            self.assertIn(
+                "its last stage begins FROM eclipse-temurin:25, not FROM ${BASE}: ui could not put it on java-25",
+                joined,
+            )
+
+            # 3. FROM ${BASE} without a global ARG BASE before the first FROM is refused.
+            with open(os.path.join(img_dir, "Dockerfile"), "w", encoding="utf-8") as handle:
+                handle.write("FROM ${BASE}\n")
+            with self.assertRaises(CONFIG.ConfigError) as ctx:
+                CONFIG.check_all(project)
+            self.assertIn("missing ARG BASE", "\n".join(ctx.exception.problems))
+
+
+class TrustedPathResolutionTest(unittest.TestCase):
+    def test_symlink_chain_through_build_ui_is_refused_while_direct_project_link_is_allowed(self):
+        # A container writes into build/ui/ and could redirect an intermediate symlink there to
+        # choose another trusted file inside the project. Config loading, command discovery, and
+        # command resolution must reject any symlink step touching build/ui/, while still allowing
+        # a project-authored link straight to another file inside the project.
+        with tempfile.TemporaryDirectory() as scratch:
+            project = os.path.realpath(scratch)
+            scripts = os.path.join(project, "sandbox", "scripts")
+            cmds = os.path.join(project, "sandbox", "commands")
+            hop_dir = os.path.join(project, "build", "ui", "sb")
+            os.makedirs(scripts)
+            os.makedirs(cmds)
+            os.makedirs(hop_dir)
+
+            real_cmd = os.path.join(scripts, "tool.sh")
+            with open(real_cmd, "w", encoding="utf-8") as handle:
+                handle.write("#!/bin/sh\n# Direct helper.\necho ok\n")
+            os.chmod(real_cmd, 0o755)
+
+            # Direct project-owned link inside the project: allowed.
+            os.symlink(os.path.join("..", "scripts", "tool.sh"), os.path.join(cmds, "direct"))
+
+            # Symlink chain hopping through build/ui/ back to real_cmd: refused.
+            hop = os.path.join(hop_dir, "hop")
+            os.symlink(real_cmd, hop)
+            os.symlink(os.path.join("..", "..", "build", "ui", "sb", "hop"), os.path.join(cmds, "bounce"))
+
+            write_config(project, {"name": "demo", "commands": "sandbox/commands"})
+
+            runnable, _ = CONFIG.discover_commands(project, "sandbox/commands")
+            names = [entry["name"] for entry in runnable]
+            self.assertEqual(["direct"], names)
+
+            ok_status, ok_path = CONFIG.resolve_command_executable(project, "sandbox/commands", "direct")
+            self.assertEqual("ok", ok_status)
+            self.assertEqual(real_cmd, ok_path)
+
+            bad_status, bad_msg = CONFIG.resolve_command_executable(project, "sandbox/commands", "bounce")
+            self.assertEqual("error", bad_status)
+            self.assertIn("build/ui/", bad_msg)
+
+            # Commands directory bouncing through build/ui/ back into scripts/: refused.
+            dir_hop = os.path.join(hop_dir, "dir-hop")
+            os.symlink(scripts, dir_hop)
+            os.symlink(os.path.join("build", "ui", "sb", "dir-hop"), os.path.join(project, "cmd-dir-bounce"))
+            dir_status, dir_msg = CONFIG.resolve_command_executable(project, "cmd-dir-bounce", "tool.sh")
+            self.assertEqual("error", dir_status)
+            self.assertIn("build/ui/", dir_msg)
+
+            # ui-sandbox.json bouncing through build/ui/ back to a real JSON file in the project: refused.
+            real_cfg = os.path.join(project, "sandbox", "real.json")
+            with open(real_cfg, "w", encoding="utf-8") as handle:
+                json.dump({"name": "demo"}, handle)
+            cfg_hop = os.path.join(hop_dir, "cfg-hop")
+            os.symlink(real_cfg, cfg_hop)
+            os.unlink(os.path.join(project, "ui-sandbox.json"))
+            os.symlink(os.path.join("build", "ui", "sb", "cfg-hop"), os.path.join(project, "ui-sandbox.json"))
+            with self.assertRaises(CONFIG.ConfigError) as ctx:
+                CONFIG.load(project)
+            self.assertIn("build/ui/", "\n".join(ctx.exception.problems))
+
+            # Invalid UTF-8 config raises ConfigError instead of escaping as UnicodeDecodeError.
+            os.unlink(os.path.join(project, "ui-sandbox.json"))
+            with open(os.path.join(project, "ui-sandbox.json"), "wb") as handle:
+                handle.write(b'{"name":"\xff"}')
+            with self.assertRaises(CONFIG.ConfigError) as ctx:
+                CONFIG.load(project)
+            self.assertIn("UTF-8", "\n".join(ctx.exception.problems))
+
+
+if __name__ == "__main__":
+    unittest.main()

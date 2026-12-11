@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and check (Java ${{ matrix.java }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      MISE_USE_VERSIONS_HOST: "false"
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [25, 17]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # The JDK that .mise.toml pins, the one every developer builds with.
+      - uses: jdx/mise-action@v5
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      # Install Temurin 17 through mise and hand its home to Gradle for the Java 17 test run.
+      - name: Install Java 17
+        if: matrix.java == 17
+        run: |
+          mise install java@temurin-17.0.21+9
+          echo "TEST_JAVA_HOME=$(mise where java@temurin-17.0.21+9)" >> "$GITHUB_ENV"
+
+      # Compiles (targeting Java 17), runs the headless tests (:mcp:test,
+      # :swing-agent:agent:test, :swing-agent:agent:headlessTest), and checks formatting.
+      - name: Build
+        if: matrix.java == 25
+        run: mise exec -- ./gradlew build --continue
+
+      # Compiles on the pinned Java 25 toolchain (--release 17) and runs the headless suites on 17.
+      - name: Test on Java 17
+        if: matrix.java == 17
+        run: |
+          mise exec -- ./gradlew test headlessTest --continue \
+            -PtestJava=17 \
+            "-Dorg.gradle.java.installations.paths=$TEST_JAVA_HOME" \
+            --rerun-tasks --no-build-cache
+
+      # Headless stdlib-Python tests for the sandbox CLI, config reader, MCP server, relay, review, and scrub check.
+      - name: Tool and sandbox tests
+        if: matrix.java == 25
+        run: |
+          tools/config-test
+          tools/ui-test
+          tools/ui-mcp-test
+          tools/init-test
+          tools/ui-tour-review-test
+          tools/scrub-check-test
+          tools/mcp-relay-test
+          tools/ui config check
+          tools/ui init --check
+
+      - name: Upload test reports
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-reports-java-${{ matrix.java }}
+          path: |
+            **/build/reports/tests/
+            **/build/test-results/
+          retention-days: 7
+
+  sandbox:
+    name: Sample sandbox
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MISE_USE_VERSIONS_HOST: "false"
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: jdx/mise-action@v5
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Drive sample sandbox
+        run: tools/sample-test
+
+      - name: Exercise the packaged tool in a fresh project
+        run: |
+          tools/release-tarball 0.0.0-ci build/release
+          tools/release-test build/release/ui-sandbox-0.0.0-ci.tar.gz

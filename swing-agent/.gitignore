@@ -1,0 +1,3 @@
+# Build output, and the class files an IDE's Java tooling writes beside the sources.
+build/
+bin/

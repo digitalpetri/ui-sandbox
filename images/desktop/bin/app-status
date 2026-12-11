@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Usage: app-status <name>
+# Says whether an application that app-start began is running, and how it ended if it has.
+# Exits 0 either way, and for a name that was never started.
+#
+# An application is the command and whatever stays in its process group. A process that
+# leaves the group, with setsid for one, is no longer part of it: app-status does not see it
+# and app-stop does not stop it.
+set -euo pipefail
+
+source /usr/local/lib/desktop/common.sh
+
+help_if_asked "$@"
+
+(($# == 1)) || fail "usage: app-status <name>"
+
+name="$1"
+
+require_name "$name"
+
+pid=null
+exit_code=null
+running=false
+
+if ! pid="$(app_pid "$name")"; then
+  pid=null
+elif app_running "$name"; then
+  running=true
+else
+  exit_code="$(app_exit_code "$name")" || exit_code=null
+fi
+
+print_json \
+  --arg name "$name" \
+  --argjson running "$running" \
+  --argjson pid "$pid" \
+  --argjson exitCode "$exit_code" \
+  '{$name, $running, $pid, $exitCode}'

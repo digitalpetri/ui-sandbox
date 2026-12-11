@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Print a view-only tailnet watch link for a running ui-sandbox desktop container.
+# Invoked by `bin/ui watch --share` as: watch-share <desktop-container> <network>
+# Queried by `bin/ui status` as:        watch-share --status <desktop-container>
+# Run by the systemd user unit as:      watch-share --relay <id> <tail-ip> <port> <bridge>
+# Linux only; uses bash 4.3+ features (var-fd redirection and `wait -n`) in --relay.
+set -euo pipefail
+unset CDPATH
+
+die() { echo "ui: $*" >&2; exit 1; }
+
+if [[ ${1:-} == --relay ]]; then
+  shift
+  id=$1 tail_ip=$2 port=$3 bridge=$4
+
+  # The desktop image already contains the VNC encoder and web client. A second encoder
+  # ignores input even when someone unlocks the regular viewer on the workstation.
+  viewer=$(cat <<'DESKTOP'
+set -euo pipefail
+umask 077
+dir="$XDG_RUNTIME_DIR/ui-sandbox-watch"
+mkdir -p "$dir"
+exec 9>"$dir/lock"
+flock -n 9 || exit 1
+for ((attempt=0; attempt<80; attempt++)); do
+  desktop-ready >/dev/null 2>&1 && break
+  sleep .25
+done
+desktop-ready >/dev/null
+openssl rand -hex 4 > "$dir/password"
+tr -d '\n' < "$dir/password" |
+  openssl enc -des-ecb -provider legacy -provider default -nopad -K e84ad660c4721ae0 > "$dir/rfbauth"
+x11vnc -display "$DISPLAY" -localhost -no6 -rfbport 5901 -rfbauth "$dir/rfbauth" \
+  -viewonly -noremote -novncconnect -nosel -norc -quiet -forever -shared &
+vnc=$!
+websockify --web /usr/share/novnc "$1:6081" 127.0.0.1:5901 &
+web=$!
+# When the host relay stops, Docker closes stdin. Release both container listeners.
+exec 8<&0
+cat <&8 >/dev/null &
+lease=$!
+trap 'kill "$web" "$vnc" "$lease" 2>/dev/null || true' EXIT
+wait -n "$web" "$vnc" "$lease"
+DESKTOP
+  )
+  exec {lease}> >(docker exec -i "$id" bash -c "$viewer" watch-share "$bridge")
+  desktop=$!
+  socat "TCP4-LISTEN:$port,bind=$tail_ip,range=100.64.0.0/10,reuseaddr,fork" "TCP4:$bridge:6081" &
+  proxy=$!
+  trap 'exec {lease}>&-; kill "$proxy" 2>/dev/null || true' EXIT
+  wait -n "$desktop" "$proxy"
+  exit
+fi
+
+if [[ ${1:-} == --status ]]; then
+  [[ $# == 2 ]] || exit 1
+  [[ $(uname -s) == Linux ]] || exit 1
+  command -v systemctl > /dev/null 2>&1 || exit 1
+  id="$(docker inspect --type container --format '{{.Id}}' "$2" 2> /dev/null || true)"
+  [[ $id =~ ^[[:xdigit:]]{64}$ ]] || exit 1
+  unit="ui-sandbox-watch-${id:0:16}.service"
+  systemctl --user is-active --quiet "$unit" || exit 1
+  command -v tailscale > /dev/null 2>&1 || exit 1
+  command -v jq > /dev/null 2>&1 || exit 1
+  address="$(docker port "$id" 6080/tcp 2> /dev/null | head -n 1 || true)"
+  [[ $address =~ ^127\.0\.0\.1:([0-9]+)$ ]] || exit 1
+  port="${BASH_REMATCH[1]}"
+  host="$(tailscale status --json 2> /dev/null | jq -er 'select(.BackendState == "Running") | .Self.DNSName | rtrimstr(".") | select(length > 0)' 2> /dev/null || true)"
+  [[ -n $host ]] || exit 1
+  password="$(docker exec "$id" sh -c 'cat "$XDG_RUNTIME_DIR/ui-sandbox-watch/password"' 2> /dev/null || true)"
+  [[ -n $password ]] || exit 1
+  printf 'http://%s:%s/vnc.html?autoconnect=1&view_only=1&resize=scale#password=%s\n' "$host" "$port" "$password"
+  exit 0
+fi
+
+[[ $# == 2 ]] || die "usage: watch-share <desktop-container> <network>"
+
+[[ $(uname -s) == Linux ]] || die "watch --share needs Linux"
+command -v systemd-run > /dev/null 2>&1 || die "watch --share needs systemd-run"
+command -v systemctl > /dev/null 2>&1 || die "watch --share needs systemd-run"
+command -v socat > /dev/null 2>&1 || die "watch --share needs socat"
+command -v jq > /dev/null 2>&1 || die "watch --share needs jq"
+command -v curl > /dev/null 2>&1 || die "watch --share needs curl"
+command -v tailscale > /dev/null 2>&1 || die "watch --share needs tailscale running"
+
+ts_json="$(tailscale status --json 2> /dev/null || true)"
+host="$(printf '%s' "$ts_json" | jq -er 'select(.BackendState == "Running") | .Self.DNSName | rtrimstr(".") | select(length > 0)' 2> /dev/null || true)"
+[[ -n $host ]] || die "watch --share needs tailscale running"
+tail_ip="$(tailscale ip -4 2> /dev/null | head -n 1 || true)"
+[[ -n $tail_ip ]] || die "watch --share needs tailscale running"
+
+desktop_name="$1"
+network="$2"
+id="$(docker inspect --type container --format '{{.Id}}' "$desktop_name" 2> /dev/null || true)"
+[[ $id =~ ^[[:xdigit:]]{64}$ ]] || die "expected one running desktop container $desktop_name"
+running="$(docker inspect --type container --format '{{.State.Running}}' "$id" 2> /dev/null || true)"
+[[ $running == true ]] || die "desktop container $desktop_name is not running"
+
+bridge="$(docker inspect --format "{{(index .NetworkSettings.Networks \"$network\").IPAddress}}" "$id")"
+[[ -n $bridge ]] || die "Docker did not report $desktop_name's address on $network"
+address="$(docker port "$id" 6080/tcp | head -n 1)"
+[[ $address =~ ^127\.0\.0\.1:([0-9]+)$ ]] || die "expected a sandbox viewer on loopback"
+port="${BASH_REMATCH[1]}"
+
+unit="ui-sandbox-watch-${id:0:16}.service"
+if ! systemctl --user is-active --quiet "$unit"; then
+  systemd-run --user --quiet --collect --unit="$unit" \
+    "$(realpath -- "$0")" --relay "$id" "$tail_ip" "$port" "$bridge" ||
+    systemctl --user is-active --quiet "$unit" || die "could not start $unit"
+fi
+
+# The page and its WebSocket use the same origin. Query the tailnet listener before
+# announcing the link, and keep the VNC password in the browser fragment.
+for ((i=0; i<100; i++)); do
+  if curl --noproxy '*' -fs --max-time 1 -o /dev/null "http://$tail_ip:$port/vnc.html"; then
+    password="$(docker exec "$id" sh -c 'cat "$XDG_RUNTIME_DIR/ui-sandbox-watch/password"')"
+    printf 'http://%s:%s/vnc.html?autoconnect=1&view_only=1&resize=scale#password=%s\n' "$host" "$port" "$password"
+    exit 0
+  fi
+  systemctl --user is-active --quiet "$unit" || break
+  sleep .1
+done
+die "viewer did not start (journalctl --user -u $unit)"

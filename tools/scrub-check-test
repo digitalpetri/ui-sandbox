@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Usage: tools/scrub-check-test
+
+Tests the scrub check matcher, encoding handling, symlink scanning, and zero
+whole-file exemption behavior, and verifies that the repository itself passes.
+"""
+
+import os
+import shutil
+import subprocess
+import tempfile
+import types
+import unittest
+
+TOOLS_DIR = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(TOOLS_DIR)
+SCRUB_SCRIPT = os.path.join(TOOLS_DIR, "scrub-check")
+
+# Build forbidden test literals from fragments so this test file itself is
+# scanned in full by tools/scrub-check with no whole-file exemption.
+N = "no" + "va"
+O = "op" + "c"
+M = "mi" + "lo"
+
+
+def load_scrub_module():
+    """Compile tools/scrub-check in memory so loading it leaves no __pycache__ in tools/."""
+    module = types.ModuleType("scrub_check")
+    module.__file__ = SCRUB_SCRIPT
+    with open(SCRUB_SCRIPT, encoding="utf-8") as handle:
+        exec(compile(handle.read(), SCRUB_SCRIPT, "exec"), module.__dict__)
+    return module
+
+
+SCRUB = load_scrub_module()
+
+
+def init_repo(directory):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run(["git", "init", "--quiet", directory], check=True, env=env)
+    return env
+
+
+class MatcherTest(unittest.TestCase):
+    def test_matches_word_prefixes_across_case_camel_and_snake_case(self):
+        # Every origin-project prefix must match regardless of case or word boundary
+        # (plain words, snake_case, kebab-case, camelCase, compound prefixes, and filenames).
+        forbidden_samples = [
+            N,
+            N.title(),
+            N.upper(),
+            f"{N}-ui-desktop",
+            f"{N}.ui.sandbox",
+            f"{N}_idle",
+            f"{N.upper()}_UI_BACKEND",
+            f"{N.title()}Application",
+            f"my{N.title()}Helper",
+            f"get{N.upper()}",
+            O,
+            O.upper(),
+            f"{O.upper()} UA",
+            f"{O}.tcp://localhost:4840",
+            f"{O}-ua",
+            f"{O}_ua",
+            f"{O}ua",
+            f"{O.upper()}UA_IMAGE",
+            f"{O}ua_reverse",
+            f"{O}server.conf",
+            f"{O}Client",
+            f"{O.title()}UaClient",
+            f"{O.title()}Server",
+            f"{O.upper()}Server",
+            f"{O}tcp",
+            f"my{O.title()}Client",
+            f"get{O.upper()}",
+            f"get{O.upper()}UA",
+            f"use_{O}_now",
+            M,
+            M.title(),
+            f"{M.upper()}_SERVER",
+            f"{M}-demo",
+            f"my{M.title()}Client",
+            f"{M}server",
+        ]
+        for sample in forbidden_samples:
+            with self.subTest(sample=sample):
+                self.assertTrue(
+                    SCRUB.find_matches(sample),
+                    f"expected scrub-check to match {sample!r}",
+                )
+
+    def test_allows_innocent_words_and_interior_substrings(self):
+        # Innocent words in INNOCENT_WORDS (such as opcode/opcodes) and interior substrings
+        # (such as dropComplete or innovation) must not trigger false positives.
+        allowed_samples = [
+            "opcode",
+            "Opcode",
+            "OPCODE",
+            "opcodes",
+            "OPCODES",
+            "getOpcode",
+            "opcodeTable",
+            "OPCODE_ADD",
+            "event.dropComplete(true)",
+            "aDragThatDragAndDropCarriesTakesRealInput",
+            "innovation",
+            "renovate",
+        ]
+        for sample in allowed_samples:
+            with self.subTest(sample=sample):
+                self.assertEqual(
+                    [],
+                    SCRUB.find_matches(sample),
+                    f"expected scrub-check to allow {sample!r}",
+                )
+
+
+class RepositoryScrubTest(unittest.TestCase):
+    def test_catches_prefix_filename_and_camel_case_identifier(self):
+        # Reproduces review finding 2: compound lowercase filenames and camelCase
+        # identifiers starting with a forbidden prefix must both fail the scrub check.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = init_repo(tmp)
+            conf = f"{O}server.conf"
+            open(os.path.join(tmp, conf), "w", encoding="utf-8").close()
+            subprocess.run(["git", "-C", tmp, "add", conf], check=True, env=env)
+
+            ran = subprocess.run([SCRUB_SCRIPT, tmp], capture_output=True, text=True)
+            self.assertEqual(1, ran.returncode, ran.stdout + ran.stderr)
+            self.assertIn(conf, ran.stdout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = init_repo(tmp)
+            with open(os.path.join(tmp, "code.txt"), "w", encoding="utf-8") as handle:
+                handle.write(f"final var x = {O}Client;\n")
+            subprocess.run(["git", "-C", tmp, "add", "code.txt"], check=True, env=env)
+
+            ran = subprocess.run([SCRUB_SCRIPT, tmp], capture_output=True, text=True)
+            self.assertEqual(1, ran.returncode, ran.stdout + ran.stderr)
+            self.assertIn("code.txt:1:", ran.stdout)
+
+    def test_catches_utf16_files_and_nul_containing_text_without_skipping(self):
+        # Reproduces review finding 5: a NUL byte must not suppress a file, and UTF-16
+        # (with or without BOM) must be decoded and scanned.
+        cases = (
+            ("utf16-bom.txt", f"{M}\n".encode("utf-16")),
+            ("utf16-le-nobom.txt", f"{M}\n".encode("utf-16-le")),
+            ("utf16-be-nobom.txt", f"{M}\n".encode("utf-16-be")),
+            ("utf8-with-nul.txt", f"clean\x00{N}\n".encode("utf-8")),
+        )
+        for filename, payload in cases:
+            with self.subTest(filename=filename), tempfile.TemporaryDirectory() as tmp:
+                env = init_repo(tmp)
+                with open(os.path.join(tmp, filename), "wb") as handle:
+                    handle.write(payload)
+                subprocess.run(["git", "-C", tmp, "add", filename], check=True, env=env)
+
+                ran = subprocess.run([SCRUB_SCRIPT, tmp], capture_output=True, text=True)
+                self.assertEqual(1, ran.returncode, ran.stdout + ran.stderr)
+                self.assertIn(f"{filename}:1:", ran.stdout)
+
+    def test_scans_symlink_targets_without_following(self):
+        # Reproduces review finding 5: a tracked symlink targeting a forbidden name
+        # (even a dangling link) must be caught without following the link.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = init_repo(tmp)
+            os.symlink(N, os.path.join(tmp, "dangling-link"))
+            subprocess.run(["git", "-C", tmp, "add", "dangling-link"], check=True, env=env)
+
+            ran = subprocess.run([SCRUB_SCRIPT, tmp], capture_output=True, text=True)
+            self.assertEqual(1, ran.returncode, ran.stdout + ran.stderr)
+            self.assertIn("dangling-link", ran.stdout)
+            self.assertIn("symlink target", ran.stdout)
+
+    def test_does_not_exempt_whole_scrub_scripts_from_stray_comments(self):
+        # Reproduces review finding 5: tools/scrub-check and tools/scrub-check-test are
+        # not whole-file allowlisted, so a stray comment mentioning a forbidden term fails.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = init_repo(tmp)
+            tools = os.path.join(tmp, "tools")
+            os.makedirs(tools)
+            copied_test = os.path.join(tools, "scrub-check-test")
+            shutil.copy(os.path.join(TOOLS_DIR, "scrub-check-test"), copied_test)
+            with open(copied_test, "a", encoding="utf-8") as handle:
+                handle.write(f"\n# use {N}\n")
+            subprocess.run(["git", "-C", tmp, "add", "tools/scrub-check-test"], check=True, env=env)
+
+            ran = subprocess.run([SCRUB_SCRIPT, tmp], capture_output=True, text=True)
+            self.assertEqual(1, ran.returncode, ran.stdout + ran.stderr)
+            self.assertIn("tools/scrub-check-test:", ran.stdout)
+
+    def test_skips_known_binary_archives_while_checking_clean_text(self):
+        # Binary archives identified by magic bytes (such as gradle-wrapper.jar) are skipped
+        # while clean text files pass.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = init_repo(tmp)
+            with open(os.path.join(tmp, "clean.txt"), "w", encoding="utf-8") as handle:
+                handle.write("opcode dropComplete innovation\n")
+            with open(os.path.join(tmp, "archive.jar"), "wb") as handle:
+                handle.write(b"PK\x03\x04\x00" + N.encode("ascii") + b"\x00")
+            subprocess.run(["git", "-C", tmp, "add", "clean.txt", "archive.jar"], check=True, env=env)
+
+            ran = subprocess.run([SCRUB_SCRIPT, tmp], capture_output=True, text=True)
+            self.assertEqual(0, ran.returncode, ran.stdout + ran.stderr)
+
+    def test_repository_is_clean(self):
+        # Every tracked file in ui-sandbox (with zero file exemptions) must pass scrub-check.
+        ran = subprocess.run([SCRUB_SCRIPT, ROOT], capture_output=True, text=True)
+        self.assertEqual(0, ran.returncode, ran.stdout + ran.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
