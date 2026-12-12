@@ -8,10 +8,29 @@ any build system. The desktop builds locally the first time you start it.
 Read the [trust model](../SECURITY.md) before running an unfamiliar project. The host must
 be able to run `docker info`. You don't need a host JDK for the one-file demo below.
 
+## Let an agent set up an existing app
+
+[Copy the setup prompt](../README.md#set-up-your-project-with-an-agent) into a coding agent
+working in your project. It points directly to the [ui-sandbox skill](../skills/ui-sandbox/SKILL.md),
+which the agent can read as plain Markdown. Review the changes and the screenshot it returns.
+
+To keep the skill available for later tasks, use the optional
+[Skills CLI](https://github.com/vercel-labs/skills) from your project root and select your agent.
+
+```bash
+npx skills add digitalpetri/ui-sandbox --skill ui-sandbox
+```
+
+This installs instructions. The setup step still needs to configure the app and install
+the host tools. Once configured, try asking your agent to “Launch the app in ui-sandbox,
+open the settings dialog, and show me a screenshot.”
+
 ## Start from an empty directory
 
 This installs the host release and launches a Swing window from source using the container's
-JDK. You can also use the example as a check after upgrading.
+JDK. You can also use the example as a check after upgrading. The inline
+`MISE_USE_VERSIONS_HOST=false` asks GitHub directly so setup works before the mise
+version index picks up a release.
 
 ```bash
 git init --quiet hello-ui
@@ -35,7 +54,7 @@ class Hello {
   }
 }
 JAVA
-mise exec github:digitalpetri/ui-sandbox@0.1.0 -- \
+MISE_USE_VERSIONS_HOST=false mise exec github:digitalpetri/ui-sandbox@0.1.0 -- \
   ui init --app hello --java 17 -- java Hello.java
 tools/ui config check
 tools/ui up --size 1280x800
@@ -124,7 +143,7 @@ version below with the release you want, stop the old desktop, then update the p
 
 ```bash
 tools/ui down
-mise use github:digitalpetri/ui-sandbox@0.1.0
+MISE_USE_VERSIONS_HOST=false mise use github:digitalpetri/ui-sandbox@0.1.0
 mise lock
 tools/ui init
 tools/ui init --check
@@ -134,5 +153,3 @@ tools/ui config check
 Restart the MCP client to pick up changed tools and instructions. Init refreshes the
 marked section of `AGENTS.md` and recognizes its own wrapper templates. Use `--force`
 only if you intend to replace edited wrappers or a conflicting `ui` server entry.
-If mise cannot find a newly published release, set `MISE_USE_VERSIONS_HOST=false` for
-the installation shell to query GitHub directly.

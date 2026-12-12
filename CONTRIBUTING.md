@@ -67,7 +67,8 @@ a screenshot for visible changes after checking it for sensitive information. Us
 
 ## Host release checklist
 
-1. Update the version in the installation examples. Add the version to
+1. Update the version in the installation examples and the [agent skill](skills/ui-sandbox/SKILL.md),
+   including its documentation links. Add the version to
    [CHANGELOG.md](CHANGELOG.md) with **What a project must change** and keep the Unreleased
    section for CI. Commit and verify the release tree.
 2. Run the checks above and pack the actual version twice in separate directories. Compare

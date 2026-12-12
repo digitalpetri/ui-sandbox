@@ -1,0 +1,4 @@
+interface:
+  display_name: "UI Sandbox"
+  short_description: "Set up and drive desktop apps in Docker"
+  default_prompt: "Use $ui-sandbox to launch this project’s desktop app and verify a visible interaction in Docker."

@@ -16,6 +16,20 @@ These are component screenshots from the sample. The valve is custom-painted. A
 [sample plugin](swing-agent/sample-plugin/README.md) makes it possible to click the valve
 by name and check its state without hardcoding screen coordinates.
 
+## Set up your project with an agent
+
+Open a trusted project in your coding agent and paste this prompt.
+
+```text
+Read https://raw.githubusercontent.com/digitalpetri/ui-sandbox/main/skills/ui-sandbox/SKILL.md
+Set up ui-sandbox for this project's desktop app. Build it, launch it in Docker,
+verify one safe interaction, and show me the screenshot and what you changed.
+```
+
+The [agent guide](skills/ui-sandbox/SKILL.md) doubles as an installable skill.
+The prompt works without installing it. For an empty project or a manual walkthrough,
+start with the [installation guide](docs/install.md).
+
 ## Try the sample
 
 Use a Linux host with Docker, Git, Bash, coreutils, Python 3.9+ and
@@ -52,7 +66,7 @@ Build your app on the host. From the root of a Git project, make sure Git ignore
 
 ```bash
 git check-ignore -q build/ui/probe || printf '\nbuild/ui/\n' >> .gitignore
-mise exec github:digitalpetri/ui-sandbox@0.1.0 -- \
+MISE_USE_VERSIONS_HOST=false mise exec github:digitalpetri/ui-sandbox@0.1.0 -- \
   ui init --app myapp --java 17 -- java -jar build/libs/myapp.jar
 tools/ui up
 tools/ui app start myapp
